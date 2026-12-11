@@ -1,0 +1,47 @@
+/* Основа остаётся неподвижной. На ней меняется только участок морды.
+   Атлас 3 × 4 в порядке строк. Используется в OBS и на странице настроек. */
+.noir .ink {
+  position: relative;
+  background: url("/img/noir-cat.webp") center bottom / contain no-repeat;
+}
+.noir .ink img { display: none }
+.noir .ink:not([data-f="idle"])::after {
+  content: "";
+  position: absolute;
+  left: 32.7%;
+  top: 27.9%;
+  width: 49%;
+  height: 36.75%;
+  background: url("/img/noir-expressions.webp") var(--x, 0%) var(--y, 0%) / 300% 400% no-repeat;
+  /* У границ ячейки проявляется исходная шерсть. */
+  mask-image: radial-gradient(ellipse 50% 50% at center, #000 78%, transparent 100%);
+}
+.ink[data-f="blink"] { --x: 50% }
+.noir .ink[data-f="blink"]::after {
+  mask-image: radial-gradient(ellipse 50% 23% at 50% 28%, #000 82%, transparent 100%);
+}
+.ink[data-f="talk"] { --x: 100% }
+.noir .ink[data-f="talk"]::after {
+  left: 34.6%;
+  top: 27.2%;
+  mask-image: radial-gradient(ellipse 26% 25% at 54% 74%, #000 74%, transparent 100%);
+}
+.ink[data-f="shout"] { --y: 33.3333% }
+.ink[data-f="sad"] { --x: 50%; --y: 33.3333% }
+.ink[data-f="sad-talk"] { --x: 100%; --y: 33.3333% }
+.ink[data-f="laugh"] { --y: 66.6667% }
+.ink[data-f="surprise"] { --x: 50%; --y: 66.6667% }
+.ink[data-f="sing"] { --x: 100%; --y: 66.6667% }
+.ink[data-f="eat"] { --y: 100% }
+.noir .ink[data-f="sing"]::after, .noir .ink[data-f="eat"]::after {
+  mask-image: linear-gradient(90deg, transparent, black 10% 92%, transparent),
+              linear-gradient(transparent, black 12% 89%, transparent);
+  mask-composite: intersect;
+}
+.noir .a-eat .ink[data-f="eat"]::after {
+  animation: noir-chew .5s steps(1) infinite;
+}
+@keyframes noir-chew {
+  0%, 100% { background-position: 0 100% }
+  50% { background-position: 50% 100% }
+}

@@ -7,8 +7,8 @@
 1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,3,0,0
+PRODUCTVERSION 2,3,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -18,8 +18,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Vox — голосовой помощник стримера"
       VALUE "ProductName", "Vox"
-      VALUE "FileVersion", "2.1.0"
-      VALUE "ProductVersion", "2.1.0"
+      VALUE "FileVersion", "2.3.0"
+      VALUE "ProductVersion", "2.3.0"
       VALUE "OriginalFilename", "vox.exe"
       VALUE "CompanyName", "denprog5"
       VALUE "Comments", "Автор — banshee, twitch.tv/banshee_nt"

@@ -1,0 +1,210 @@
+/* Локальные шрифты и статичный фон. Анимация аватара остаётся в его iframe. */
+:root {
+  color-scheme: dark;
+  --bg: #101116; --panel: #1a1b23; --field: #121319; --edge: #2b2d39;
+  --muted: #a4a6b8; --text: #f4f4fa; --accent: #b7a4ff; --mint: #65e0bb;
+  --bad: #ff909e; --warn: #ffca8a;
+}
+* { box-sizing: border-box }
+[hidden], p:empty, #trainBox:empty, #calib:empty { display: none !important }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, sans-serif }
+a { color: var(--accent); text-decoration: none }
+a:hover { color: white }
+h1, h2 { margin: 0; line-height: 1.25; font-weight: 650; letter-spacing: -.025em }
+h1 { font-size: 26px } h2 { font-size: 17px }
+p, small, .caption { color: var(--muted); font-size: 13px }
+p { margin: 12px 0 0; overflow-wrap: anywhere }
+button, select, input { font: inherit; color: inherit; min-width: 0; margin: 0 }
+button, select, summary, input[type=checkbox], input[type=range], .switch { cursor: pointer }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+i[data-icon] { display: inline-flex; flex: none; line-height: 1 }
+svg { width: 19px; height: 19px }
+.shell { width: min(1190px, 94%); margin-inline: auto }
+header { background: #14151b; border-bottom: 1px solid var(--edge) }
+.bar, .line, .heading, .setting, .switch, summary, button, .legend, .game, #status, #voiceChip { display: flex; align-items: center; gap: 10px }
+.bar { height: 74px }
+.brand { font-size: 24px; letter-spacing: -.04em }
+.game { color: var(--accent); font-size: 13px; font-weight: 600; margin-left: 10px; padding-left: 20px; border-left: 1px solid #373846; gap: 8px }
+#save { margin-left: auto; font-size: 13px; color: var(--muted) }
+#status, #voiceChip, #emoChip { border-radius: 30px; font-weight: 550; font-size: 13px; padding: 6px 12px; color: var(--muted); background: #22232c; gap: 8px }
+#status::before, #voiceChip::before { content: ""; height: 7px; width: 7px; border-radius: 50%; background: currentColor }
+#status.ok, #voiceChip.talk, .good, #obsState.ok { color: var(--mint) }
+#status.ok, #voiceChip.talk { background: #19332f }
+#voiceChip.shout, .bad { color: var(--bad) }
+.warn, .mid, #warning { color: var(--warn) }
+#warning { border-left: 3px solid; padding: 10px 14px; background: #352a23; margin-bottom: 12px; overflow-wrap: anywhere }
+.layout { display: grid; grid-template-columns: 196px minmax(0, 1fr) clamp(292px, 28vw, 354px); gap: clamp(20px, 2.5vw, 36px); align-items: start; padding: 32px 0 44px }
+nav, aside { position: sticky; top: 20px }
+#toPreview { display: none }
+aside { scroll-margin-top: 12px }
+nav a { display: flex; align-items: center; gap: 13px; border-radius: 11px; color: #b6b8ca; padding: 13px 15px; font-weight: 550; margin-bottom: 4px }
+nav a:hover { background: var(--panel) }
+nav a[aria-current] { color: #cabbff; background: #2c2544 }
+hr { margin: 16px 10px; border: 0; border-top: 1px solid var(--edge) }
+main, aside, section, .line > *, .setting > *, .slider > *, .emo > *, .train > * { min-width: 0 }
+section { scroll-margin-top: 280px }
+.heading, .split, .setting { justify-content: space-between }
+.heading { min-height: 40px; margin-bottom: 20px }
+.heading a { font-size: 13px; font-weight: 550 }
+.panel, .stage { background: var(--panel); border: 1px solid var(--edge); border-radius: 18px; padding: 22px 24px; margin-bottom: 16px }
+button, input[type=text], select { border: 1px solid #383a49; border-radius: 10px; background: var(--field); padding: 10px 13px; min-height: 42px }
+input[type=text], select { flex: 1; width: 100%; text-overflow: ellipsis }
+select { padding-right: 7px }
+button { justify-content: center; font-weight: 600; font-size: 14px; color: #eeeff8; background: #262833; gap: 8px; line-height: 1.25 }
+button:hover:not(:disabled), select:hover:not(:disabled), input[type=text]:hover { border-color: #9e8dde }
+button:disabled, input:disabled, select:disabled { opacity: .46; cursor: default }
+button.primary { color: #19132d; background: var(--accent); border-color: transparent; font-weight: 650 }
+button.primary:hover:not(:disabled) { background: #c7b9ff }
+button.plain { min-height: 24px; padding: 0; background: none; border: 0; color: var(--accent); font-size: 13px }
+.wide { width: 100% }
+input[type=checkbox] { flex: none; appearance: none; background: #494b5b; width: 38px; height: 22px; border-radius: 20px; padding: 3px }
+input[type=checkbox]::before { content: ""; display: block; width: 16px; height: 16px; background: #fff; border-radius: 50% }
+input[type=checkbox]:checked { background: #9678fa }
+input[type=checkbox]:checked::before { margin-left: 16px }
+input[type=range] { accent-color: var(--accent); width: 100% }
+.switch { font-size: 14px; font-weight: 550 }
+.panel > label[for], #words label { display: block; margin: 18px 0 9px; font-weight: 550 }
+.panel > label:first-child { margin-top: 0 }
+.panel > .line + .line, .panel > select + .line { margin-top: 22px }
+#micWarn + .line { margin-top: 22px }
+#micDb, #donDb { font-size: 15px; color: var(--mint); font-variant-numeric: tabular-nums }
+.meter { position: relative; border-radius: 4px; background: #353746; height: 15px; margin-top: 12px }
+.meter i { display: block; height: 100%; width: 0; background: var(--mint); border-radius: inherit }
+.meter:not(.small)::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 calc(2% - 3px), var(--panel) calc(2% - 3px) 2%) }
+.meter b { position: absolute; top: -3px; bottom: -3px; background: white; width: 2px; z-index: 1; border-radius: 2px }
+.meter b.s { background: var(--bad) }
+.scale, .legend { display: flex; justify-content: space-between; color: var(--muted); margin-top: 8px; font: 12px/1.5 "Segoe UI", sans-serif }
+.legend { justify-content: flex-start; gap: 20px; font-size: 13px; margin-top: 13px }
+.legend span::before { content: ""; display: inline-block; height: 10px; border-left: 3px solid white; margin-right: 7px }
+.legend span + span::before { border-color: var(--bad) }
+.legend b { font-weight: 500; color: var(--text); margin-left: 4px }
+.auto > .line i, summary i { color: var(--accent) }
+.time { margin-left: auto; color: var(--muted); font-size: 13px }
+.steps { display: flex; list-style: none; padding: 0; margin: 22px 0; justify-content: space-evenly }
+.steps li { display: grid; flex: 1; justify-items: center; gap: 3px; position: relative; font-weight: 550 }
+.steps li + li::before { content: ""; position: absolute; width: calc(100% - 62px); right: calc(50% + 31px); top: 20px; border-top: 1px dashed #505263 }
+.steps i { background: #2a293b; color: #c2b6f3; padding: 11px; border-radius: 14px; margin-bottom: 4px }
+.steps .done i { color: var(--mint); background: #19332f }
+.steps .current i { background: var(--accent); color: var(--field) }
+.steps .current small { color: var(--accent) }
+#calibBtn { min-height: 44px }
+#calib, #trainBox, #overall { padding: 12px 14px; border-radius: 10px; background: #282638; margin-bottom: 14px; overflow-wrap: anywhere }
+details.panel { padding-block: 0 }
+details[open] { padding-bottom: 19px }
+summary { list-style: none; font-weight: 600; padding: 17px 0 }
+summary::-webkit-details-marker { display: none }
+summary::after { content: ""; margin-left: auto; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg) translate(-2px, -2px) }
+details[open] summary::after { transform: rotate(225deg) }
+.setting, .slider { padding-block: 15px; border-bottom: 1px solid var(--edge) }
+.setting:first-child { padding-top: 0 }
+.setting:last-child, .slider:last-child { padding-bottom: 0; border-bottom: 0 }
+.setting + label[for] { margin-top: 20px }
+.slider { display: grid; grid-template-columns: minmax(120px, 1fr) 1.6fr 58px; gap: 12px; align-items: center }
+.val { text-align: right; color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums }
+#sw_hour { flex: 0 0 100px }
+#sw_count { font-size: 36px; line-height: 1; font-variant-numeric: tabular-nums }
+#sw_count.off, #sw_count + span { color: var(--muted) }
+#keys .line { margin-top: 16px; justify-content: space-between }
+kbd { border: 1px solid #404250; background: var(--field); padding: 3px 7px; font: 13px Consolas, monospace; border-radius: 5px }
+.emo, .train { display: grid; align-items: center; gap: 14px }
+.emo { grid-template-columns: 1.3fr .8fr 1fr }
+#emos .emo, .train { border-top: 1px solid var(--edge); padding: 14px 0 }
+.caption { margin-bottom: 14px }
+.emo .meter { height: 7px; border-radius: 20px; margin: 0 }
+.emo .meter i { background: var(--accent) }
+.emo .meter b { top: -2px; bottom: -2px }
+.emo small, .train small { display: block; margin-top: 3px; font-size: 12px }
+.emo .val { min-width: 17px }
+.emo:has([data-on]:not(:checked)) > :not(:first-child) { opacity: .4 }
+.emo:has([data-on]:not(:checked)) .meter i { visibility: hidden }
+.train { grid-template-columns: minmax(0,1fr) auto auto; gap: 9px }
+.train .portrait { width: 46px; height: 46px; border-radius: 12px; background: #313242; flex: none }
+.train button { min-height: 36px; padding: 8px 10px; font-size: 13px }
+.train .delete { padding: 6px; min-height: 32px; border: none; background: transparent; color: var(--muted) }
+.delete:hover:not(:disabled) { color: var(--bad) }
+.train .num { color: var(--muted); margin-left: 6px; font-size: 12px }
+.train.active { color: var(--accent) }
+#trainBox { text-align: center; color: var(--accent); font-weight: 600; position: sticky; top: 8px; z-index: 1 }
+#obsState { overflow-wrap: anywhere; max-width: 55%; text-align: right; color: var(--muted) }
+.stage { padding: 0; aspect-ratio: 1.25; position: relative; overflow: hidden; background: radial-gradient(ellipse at 50% 95%, #8669ce, #504080 52%, #30294c 96%); border-color: #51416e; margin-bottom: 10px }
+.stage::before { content: ""; position: absolute; inset: 0; background: radial-gradient(#d5c9ff26 1px, transparent 1.2px) 0 0 / 18px 18px }
+.stage iframe, #localCat { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border: 0; object-fit: contain; object-position: center bottom; pointer-events: none }
+.stage iframe { color-scheme: light }
+#localCat { height: 90%; top: auto; width: auto; aspect-ratio: 1; margin-inline: auto }
+.noir #localCat { bottom: -6% }
+.ink img, #faces .ink { display: block; width: 100%; height: 100%; object-fit: contain }
+.portrait { overflow: hidden }
+.noir .stage { background: radial-gradient(ellipse at 55% 60%, #bab4b3, #847e83 60%, #55525c); border-color: #67616a }
+.noir .stage i[data-icon="star"] { display: none }
+.noir .stage::before { opacity: .25 }
+.noir .portrait, .noir #faces button { background-color: #77727d }
+.skins { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px }
+.skins button { padding: 8px; background: #30303e; color: var(--muted); flex-wrap: wrap }
+.skins img { width: 64px; height: 64px; background: #88838c; border-radius: 8px }
+.skins [aria-pressed=true] { border-color: var(--accent); background: #3b315b; color: white }
+.stage i { position: absolute; color: #dccdff; left: 12%; top: 18% }
+.stage i:nth-of-type(2) { left: 84%; top: 37%; transform: scale(.62) }
+.stage i:nth-of-type(3) { left: 75%; top: 13%; transform: scale(.43) }
+#emoChip { position: absolute; bottom: 12px; left: 12px; background: #19172cde; color: white }
+.reactions { padding: 16px; margin-bottom: 10px }
+#faces { display: flex; gap: 7px; margin: 12px 0 16px }
+#faces button { padding: 0; flex: 1; overflow: hidden; aspect-ratio: 1; min-height: 0 }
+#faces img { width: 100%; height: 100%; object-fit: contain; pointer-events: none }
+#faces [aria-pressed=true] { border-color: var(--accent); background: #4a3e69; box-shadow: 0 0 0 1px var(--accent) }
+#quickCopy { color: #cec1ff; background: #27233b; border-color: #41385d; margin-bottom: 10px }
+#diagnostics { padding-inline: 16px; background: transparent }
+#diagnostics p { margin: 0 0 6px }
+@media (max-width: 1080px) {
+  .layout { grid-template-columns: minmax(0,1fr) 304px; gap: 20px; padding-top: 16px }
+  nav { grid-column: 1/-1; display: flex; gap: 4px; position: static; flex-wrap: wrap }
+  nav a { padding: 9px 11px; font-size: 13px; gap: 8px; margin: 0 }
+  nav hr { display: none }
+  .panel { padding-inline: 18px }
+}
+@media (min-width: 1081px) and (max-height: 810px) {
+  .bar { height: 62px }
+  .layout { padding-block: 18px 4px }
+  .heading { margin-bottom: 12px }
+  .stage { aspect-ratio: 1.48 }
+  main .panel { margin-bottom: 12px }
+  main div.panel { padding-block: 17px }
+  .steps { margin-block: 14px }
+  #micWarn + .line { margin-top: 16px }
+  .legend { margin-top: 9px }
+  .reactions { padding-block: 12px }
+  #faces { margin-block: 10px 12px }
+}
+@media (max-width: 805px) {
+  .layout { grid-template-columns: minmax(0,1fr); width: min(94%,600px); gap: 14px }
+  .bar { height: 60px }
+  nav { display: grid; grid-template-columns: repeat(4, 1fr) }
+  #toPreview { display: flex; background: none; border: 0; color: var(--accent) }
+  nav a, #toPreview { flex-direction: column; padding: 9px 1px; gap: 4px; font-size: 12px; text-align: center }
+  .heading { margin-bottom: 12px }
+  h1 { font-size: 23px }
+  aside { position: static; max-width: 440px; width: 100%; justify-self: center }
+  .game { border: 0; padding: 0; margin-left: 4px; font-size: 12px }
+  .game svg, #save { display: none }
+  #status { margin-left: auto; font-size: 12px; padding: 5px 9px }
+  .caption span:nth-child(2) { display: none }
+  .emo { grid-template-columns: 1fr 1fr }
+  .emo .meter { grid-column: 1 / -1; grid-row: 2; height: 4px }
+  #trains .line { gap: 5px }
+}
+@media (max-width: 510px) {
+  .panel { padding-inline: 14px; border-radius: 14px }
+  .train button { padding: 7px }
+  .train .portrait, .train button[data-rec] svg { display: none }
+  .slider { grid-template-columns: 105px 1fr 54px; gap: 8px; font-size: 13px }
+  .setting { flex-wrap: wrap }
+  #sw_mode { flex-basis: 62% }
+  #status { white-space: nowrap }
+  .bar { gap: 6px }
+  .brand { font-size: 20px }
+  .bar img { width: 30px; height: 30px }
+  .heading { gap: 5px }
+  .heading a { font-size: 12px }
+  .legend { gap: 12px }
+  .legend b { margin: 0 }
+}
+@media (max-width: 380px) { .game { display: none } }

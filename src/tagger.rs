@@ -39,6 +39,7 @@ pub struct Tagger {
     /// Отпечаток модели (размер файла): кэш признаков от другой модели не годится.
     pub tag: u32,
     groups: Vec<(&'static str, Vec<usize>)>,
+    confusers: Vec<usize>,
 }
 
 impl Tagger {
@@ -80,12 +81,17 @@ impl Tagger {
         };
         let at = AudioTagging::create(&cfg).ok_or("Не удалось загрузить модель звуков")?;
         let tag = std::fs::metadata(&model).map_or(0, |m| (m.len() & 0xff_ffff) as u32);
+        let confusers = names.iter().enumerate().filter_map(|(i, name)| {
+            matches!(name.as_str(), "Cough" | "Throat clearing" | "Sneeze" | "Shout" | "Screaming")
+                .then_some(i)
+        }).collect();
         Ok(Tagger {
             at,
             n: names.len(),
             names,
             tag,
             groups,
+            confusers,
         })
     }
 
@@ -102,6 +108,10 @@ impl Tagger {
             }
         }
         out
+    }
+
+    pub fn laugh_dominates(&self, probs: &[f32], laugh: f32) -> bool {
+        self.confusers.iter().all(|&i| laugh > 2.0 * probs[i])
     }
 
     /// Общая оценка каждой эмоции: максимум вероятностей её классов.

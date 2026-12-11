@@ -1,5 +1,5 @@
-//! Эмоции по словам. Грусть и удивление по звуку почти не отличить от обычной речи
-//! (протяжные гласные), зато их выдают слова: «ого», «ничего себе», «эх», «печаль».
+//! Эмоции по словам. Грусть и удивление могут выдавать «ого», «ничего себе»,
+//! «эх», «печаль». Если во фразе есть и те и другие, учитываем интонацию.
 //! Распознанная фраза сверяется со словарём, итог решается вместе со звуком.
 
 use std::collections::BTreeMap;
@@ -151,6 +151,9 @@ pub struct Acoustic {
 /// 4. Иначе — что слышно по звуку.
 pub fn decide(c: Counts, n_words: usize, voiced_s: f32, ac: Option<&Acoustic>) -> Option<&'static str> {
     let [surprise, sad, laugh] = c;
+    if surprise > 0 && surprise == sad && ac.is_some_and(|a| a.mean[3] > 0.6) {
+        return Some("sad");
+    }
     if surprise > 0 && surprise >= sad {
         return Some("surprise");
     }
@@ -230,5 +233,8 @@ mod tests {
         assert_eq!(decide([0, 0, 0], 0, 3.0, Some(&ac(0.8, 0.1))), Some("laugh"));
         assert_eq!(decide([0, 0, 0], 0, 1.0, Some(&ac(0.1, 0.1))), None);
         assert_eq!(decide([0, 0, 0], 5, 3.0, None), None);
+        let sad = Acoustic { mean: [0.1, 0.0, 0.0, 0.8, 0.1, 0.0], has_laugh: false };
+        assert_eq!(decide([1, 1, 0], 3, 1.0, Some(&sad)), Some("sad"));
+        assert_eq!(decide([1, 1, 0], 3, 1.0, None), Some("surprise"));
     }
 }

@@ -14,10 +14,31 @@ const NFFT: usize = 512;
 
 /// 16 признаков для окна моно 16 кГц.
 pub fn features(seg: &[f32]) -> [f32; LEN] {
+    cached_features(&mut Cache::default(), seg, seg.len() as u64)
+}
+
+/// Окна могут перекрываться. Храним только семь чисел на кадр и спектр
+/// последнего кадра. end — номер отсчёта сразу после окна с начала захвата.
+#[derive(Default)]
+pub struct Cache {
+    end: Option<u64>,
+    len: usize,
+    rows: std::collections::VecDeque<[f32; 7]>,
+    prev_log: Option<Vec<f32>>,
+}
+
+pub fn cached_features(cache: &mut Cache, seg: &[f32], end: u64) -> [f32; LEN] {
     let mut out = [0.0f32; LEN];
     if seg.len() < N + HOP {
         return out;
     }
+    let shift = cache.end.and_then(|last| end.checked_sub(last))
+        .filter(|d| cache.len == seg.len() && d % HOP as u64 == 0)
+        .map_or(cache.rows.len(), |d| (d / HOP as u64).min(cache.rows.len() as u64) as usize);
+    cache.rows.drain(..shift);
+    if cache.rows.is_empty() { cache.prev_log = None; }
+    cache.end = Some(end);
+    cache.len = seg.len();
     let win: Vec<f32> = (0..N)
         .map(|k| 0.5 - 0.5 * (2.0 * PI * k as f32 / (N - 1) as f32).cos())
         .collect();
@@ -31,12 +52,20 @@ pub fn features(seg: &[f32]) -> [f32; LEN] {
     let mut flux = Vec::new();
     let mut f0 = Vec::new();
     let mut conf = Vec::new();
-    let mut prev_log: Option<Vec<f32>> = None;
     let mut re = vec![0.0f32; NFFT];
     let mut im = vec![0.0f32; NFFT];
     let mut frame = vec![0.0f32; N];
 
-    let mut i = 0;
+    for &[energy, center, slope, flatness, change, pitch, confidence] in &cache.rows {
+        le.push(energy);
+        cent.push(center);
+        tilt.push(slope);
+        flat.push(flatness);
+        flux.push(change);
+        f0.push(pitch);
+        conf.push(confidence);
+    }
+    let mut i = cache.rows.len() * HOP;
     while i + N <= seg.len() {
         for k in 0..N {
             frame[k] = seg[i + k] * win[k];
@@ -66,13 +95,13 @@ pub fn features(seg: &[f32]) -> [f32; LEN] {
         let logs: Vec<f32> = spec.iter().map(|s| s.ln()).collect();
         let gm = (logs.iter().sum::<f32>() / nb as f32).exp();
         flat.push(gm / (spec.iter().sum::<f32>() / nb as f32));
-        flux.push(match &prev_log {
+        flux.push(match &cache.prev_log {
             Some(p) => {
                 (logs.iter().zip(p).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / nb as f32).sqrt()
             }
             None => 0.0,
         });
-        prev_log = Some(logs);
+        cache.prev_log = Some(logs);
 
         // Высота голоса — автокорреляцией, 70…500 Гц.
         let a0: f32 = frame.iter().map(|x| x * x).sum();
@@ -91,8 +120,12 @@ pub fn features(seg: &[f32]) -> [f32; LEN] {
             f0.push(RATE / best.0 as f32);
             conf.push(best.1 / a0);
         }
+        let k = le.len() - 1;
+        cache.rows.push_back([le[k], cent[k], tilt[k], flat[k], flux[k], f0[k], conf[k]]);
         i += HOP;
     }
+    // У первого кадра внутри окна нет предшественника.
+    flux[0] = 0.0;
 
     let n = le.len();
     let le_max = le.iter().copied().fold(f32::MIN, f32::max);
@@ -260,6 +293,16 @@ mod tests {
         (0..(secs * RATE) as usize)
             .map(|i| (2.0 * PI * f * i as f32 / RATE).sin() * amp)
             .collect()
+    }
+
+    #[test]
+    fn cached_features_match_full_windows() {
+        let signal = tone(217.0, 5.0, 0.35);
+        let mut cache = Cache::default();
+        for start in [0, 1600, 4160, 16960, 17321, 17481, 48000, 0] {
+            let seg = &signal[start..start + 32000];
+            assert_eq!(features(seg), cached_features(&mut cache, seg, start as u64 + 32000));
+        }
     }
 
     #[test]

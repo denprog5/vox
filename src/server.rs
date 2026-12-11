@@ -34,6 +34,11 @@ macro_rules! asset {
 static ASSETS: &[Asset] = &[
     asset!("/", "text/html; charset=utf-8", "avatar.html"),
     asset!("/settings", "text/html; charset=utf-8", "settings.html"),
+    asset!("/settings.css", "text/css; charset=utf-8", "settings.css"),
+    asset!("/settings.js", "text/javascript; charset=utf-8", "settings.js"),
+    asset!("/noir.css", "text/css; charset=utf-8", "noir.css"),
+    asset!("/img/noir-cat.webp", "image/webp", "img/noir-cat.webp"),
+    asset!("/img/noir-expressions.webp", "image/webp", "img/noir-expressions.webp"),
     asset!("/logo.png", "image/png", "logo.png"),
     asset!("/img/idle.webp", "image/webp", "img/idle.webp"),
     asset!("/img/blink.webp", "image/webp", "img/blink.webp"),

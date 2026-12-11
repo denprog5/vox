@@ -2,8 +2,8 @@
 //!
 //! Пользователь записывает по несколько коротких примеров: обычная речь, крик, смех, пение.
 //! Записи хранятся как WAV (`%APPDATA%\Vox\voice\<класс>\*.wav`), поэтому модель
-//! всегда можно пересчитать заново. Грусть и удивление по звуку от речи почти не отличить —
-//! их узнаём по словам (`words.rs`), записи этих классов в звуковую модель не идут.
+//! всегда можно пересчитать заново. Для грусти и удивления личная интонация
+//! дополняет словари (`words.rs`).
 //!
 //! Каждая запись режется на 2-секундные окна с шагом 0,25 с (только где звучит голос).
 //! Признаки окна — логиты всех 527 классов CED и 16 голосовых признаков (`prosody.rs`).
@@ -22,8 +22,7 @@ use crate::tagger::{self, Tagger};
 pub const CLASSES: [&str; 6] = ["neutral", "shout", "laugh", "sad", "surprise", "sing"];
 pub const NEUTRAL: usize = 0;
 pub const SHOUT: usize = 1;
-/// Классы, которые различаются по звуку: обычная речь, крик, смех, пение.
-pub const ACOUSTIC: [usize; 4] = [0, 1, 2, 5];
+pub const ACOUSTIC: [usize; 6] = [0, 1, 2, 3, 4, 5];
 /// Сколько записей класса нужно, чтобы он участвовал в модели.
 pub const MIN_TAKES: usize = 2;
 /// Больше не храним: самые старые записи уходят.
@@ -251,6 +250,10 @@ pub fn take_features(t: &Tagger, pcm: &[f32]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, 
 /// Признаки окна: логиты CED (в отличие от вероятностей, различия между «почти 0» и
 /// «чуть больше» не теряются) и голосовые признаки того же окна.
 pub fn features(probs: &[f32], seg: &[f32]) -> Vec<f32> {
+    with_prosody(probs, prosody::features(seg))
+}
+
+pub fn with_prosody(probs: &[f32], acoustic: [f32; prosody::LEN]) -> Vec<f32> {
     let mut f: Vec<f32> = probs
         .iter()
         .map(|&p| {
@@ -258,7 +261,7 @@ pub fn features(probs: &[f32], seg: &[f32]) -> Vec<f32> {
             (p / (1.0 - p)).ln()
         })
         .collect();
-    f.extend_from_slice(&prosody::features(seg));
+    f.extend_from_slice(&acoustic);
     f
 }
 
@@ -450,7 +453,10 @@ impl Model {
     /// Как `predict_all` для одного окна, но незнакомый звук уводится в «обычную речь».
     /// Возвращает вероятности и знакомость.
     pub fn predict_live(&self, x: &[f32]) -> ([f32; 6], f32) {
-        let mut p = self.predict_all(std::slice::from_ref(&x.to_vec()));
+        let mut p = [0.0; 6];
+        for (&c, score) in self.classes.iter().zip(self.predict(x)) {
+            p[c] = score;
+        }
         let fam = self.familiarity(x);
         let mut moved = 0.0;
         for (c, v) in p.iter_mut().enumerate() {
@@ -500,7 +506,16 @@ pub struct Report {
     pub confusion: [[f32; 6]; 6],
 }
 
-/// Классы звуковой модели: звуковые классы, у которых достаточно записей.
+impl Report {
+    /// Защита от ложных эмоций на обычной речи. Используем результат
+    /// на отложенных записях, а не уверенность на тренировочных окнах.
+    pub fn reliable(&self, class: usize) -> bool {
+        self.acc[class].is_some_and(|a| a >= 0.65)
+            && self.confusion[NEUTRAL][class] <= 0.10
+    }
+}
+
+/// Классы звуковой модели, у которых достаточно записей.
 pub fn model_classes(takes: &[TakeData]) -> Vec<usize> {
     ACOUSTIC
         .into_iter()
@@ -594,7 +609,13 @@ pub fn build(takes: &[TakeData]) -> (Option<Model>, Report) {
     }
     rep.overall = Some(sum / classes.len() as f32);
     rep.confusion = conf;
-    (Some(fit(takes, &classes, &|_| true)), rep)
+    // Не тратим время во время стрима на классы, которые модель пока
+    // не отличает от обычной речи. В отчёте сохраняем все ошибки.
+    let active: Vec<_> = classes.into_iter()
+        .filter(|&c| c == NEUTRAL || rep.reliable(c))
+        .collect();
+    let model = (active.len() > 1).then(|| fit(takes, &active, &|_| true));
+    (model, rep)
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -741,6 +762,28 @@ mod tests {
         let pcm = vec![0.5f32; 1000];
         assert_eq!(speed(&pcm, 1.25).len(), 800);
         assert_eq!(speed(&pcm, 0.8).len(), 1250);
+    }
+
+    #[test]
+    fn personal_intonation_requires_separation_from_speech() {
+        let mut r = Report::default();
+        assert!(!r.reliable(3));
+        r.acc[3] = Some(0.9);
+        r.confusion[NEUTRAL][3] = 0.3;
+        assert!(!r.reliable(3));
+        r.confusion[NEUTRAL][3] = 0.05;
+        assert!(r.reliable(3));
+        let takes: Vec<TakeData> = [0, 0, 3, 3, 4, 4].into_iter()
+            .map(|c| (c, vec![], vec![])).collect();
+        assert_eq!(model_classes(&takes), vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn ambiguous_training_falls_back_to_builtin_recognition() {
+        let data = [NEUTRAL, NEUTRAL, 2, 2].map(|c| (c, vec![vec![0.5; 8]], vec![]));
+        let (model, report) = build(&data);
+        assert!(model.is_none());
+        assert!(report.acc[2].is_some());
     }
 
     #[test]

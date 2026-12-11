@@ -41,6 +41,12 @@ impl PhraseBuilder {
 
     /// Кадр (16 кГц) и есть ли в нём голос. Возвращает законченную фразу.
     pub fn push(&mut self, frame: &[f32], active: bool) -> Option<Done> {
+        self.push_live(frame, active, false)
+    }
+
+    /// Для короткого междометия достаточно небольшой паузы. Длинные
+    /// реплики и счётчик сохраняют исходную разбивку и контекст слов.
+    pub fn push_live(&mut self, frame: &[f32], active: bool, quick: bool) -> Option<Done> {
         if !self.open {
             if !active {
                 self.preroll.extend(frame);
@@ -62,7 +68,8 @@ impl PhraseBuilder {
         } else {
             self.silence += frame.len();
         }
-        if self.silence >= PAUSE {
+        let pause = if quick && self.voiced < RATE { RATE * 32 / 100 } else { PAUSE };
+        if self.silence >= pause {
             let keep = self.pcm.len() - self.silence + KEEP_TAIL.min(self.silence);
             self.pcm.truncate(keep);
             return self.close();
@@ -149,6 +156,17 @@ mod tests {
         feed(&mut b, 1.0, false, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].id + 1, out[1].id);
+    }
+
+    #[test]
+    fn short_response_can_end_early_without_splitting_counter_phrases() {
+        for (quick, frames, expected) in [(true, 40, 32), (false, 40, 50), (true, 130, 50)] {
+            let mut b = PhraseBuilder::default();
+            for _ in 0..frames { b.push_live(&[0.2; 160], true, quick); }
+            for i in 1..=expected {
+                assert_eq!(b.push_live(&[0.0; 160], false, quick).is_some(), i == expected);
+            }
+        }
     }
 
     #[test]

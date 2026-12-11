@@ -1,7 +1,7 @@
 //! Поток анализа: микрофон → громкость (рот открыт или нет) → звук (крик, смех, пение)
 //! и слова (удивление, грусть, смех) → итоговое состояние кошки → страницы по WebSocket.
 //!
-//! Звук: оценка последних 2 секунд раз в 0,5 с (~11 мс одного ядра). Слова: голос
+//! Звук: оценка последних 2 секунд по активности и уверенности. Слова: голос
 //! собирается во фразы (до паузы 0,5 с), фраза уходит в распознавание речи в отдельном
 //! потоке; по словам и звуку фразы решается эмоция, по словам же считается мат для OBS.
 //! В тишине не работает ничего.
@@ -28,12 +28,16 @@ use crate::voice::{self, Model, Report, Take};
 use crate::win;
 use crate::words::{self, Acoustic, Lexicon};
 
+#[cfg(test)]
+mod replay;
+mod cadence;
+use cadence::{Cadence, Step};
+
 const FRAME_MS: u32 = 10;
-/// Окно для распознавания звуков и шаг между оценками.
+/// Окно для распознавания звуков.
 const WINDOW: usize = voice::WIN;
-const TAG_EVERY_FRAMES: u32 = 50;
 /// Слова фразы, распознанные позже этого, эмоцию уже не включают (мат всё равно считается).
-const WORDS_LATE: Duration = Duration::from_secs(3);
+const WORDS_LATE: Duration = Duration::from_millis(1200);
 /// Сколько фраз может ждать распознавания (≈ минута речи).
 const PENDING_MAX: usize = 32;
 /// Эмоция по словам включается только для фраз не короче этого.
@@ -44,7 +48,7 @@ fn train_seconds(class: &str) -> f32 {
     if class == "neutral" { 8.0 } else { 4.0 }
 }
 /// Сколько держать «кричит» после последнего окна, где нейросеть услышала крик.
-const NET_SHOUT_HOLD: Duration = Duration::from_millis(700);
+const NET_SHOUT_HOLD: Duration = Duration::from_millis(900);
 
 /// Порог уверенности личной модели: чувствительность 1 → 0,75 … 10 → 0,39.
 fn post_thr(sens: u8) -> f32 {
@@ -220,8 +224,10 @@ struct Worker {
     talk_until: Instant,
     shout_until: Instant,
     voice: Voice,
-    active_until: Instant,
-    frames_since_tag: u32,
+    cadence: Cadence,
+    input: Vec<f32>,
+    sample_count: u64,
+    prosody: crate::prosody::Cache,
 
     hits: BTreeMap<&'static str, VecDeque<bool>>,
     levels: BTreeMap<&'static str, f32>,
@@ -234,7 +240,7 @@ struct Worker {
 
     training: Option<Training>,
 
-    sent_state: String,
+    sent_state: Option<(Voice, String, f32)>,
     sent_at: Instant,
     meter_at: Instant,
 }
@@ -284,8 +290,10 @@ impl Worker {
             talk_until: now,
             shout_until: now,
             voice: Voice::Quiet,
-            active_until: now,
-            frames_since_tag: 0,
+            cadence: Cadence::default(),
+            input: Vec::new(),
+            sample_count: 0,
+            prosody: Default::default(),
             hits: EMOTIONS.iter().map(|e| (*e, VecDeque::new())).collect(),
             levels: EMOTIONS.iter().chain(&["shout"]).map(|e| (*e, 0.0)).collect(),
             heard: Vec::new(),
@@ -294,7 +302,7 @@ impl Worker {
             eat_until: now,
             don_db: -100.0,
             training: None,
-            sent_state: String::new(),
+            sent_state: None,
             sent_at: now,
             meter_at: now,
         };
@@ -352,6 +360,15 @@ impl Worker {
                 self.frame_len = (rate * FRAME_MS / 1000).max(1) as usize;
                 self.frame.clear();
                 self.ring.clear();
+                self.cadence = Cadence::default();
+                self.sample_count = 0;
+                self.prosody = Default::default();
+                self.reset_scores();
+                self.talk_until = now;
+                self.shout_until = now;
+                self.net_shout_until = now;
+                self.loud_since = None;
+                self.smooth = -100.0;
                 self.resampler = (rate != tagger::RATE as u32)
                     .then(|| LinearResampler::create(rate as i32, tagger::RATE))
                     .flatten();
@@ -413,12 +430,10 @@ impl Worker {
                 }
             }
             Ctrl::Train(class) => {
-                let Some(ci) = voice::class_index(&class) else {
+                if voice::class_index(&class).is_none() {
                     return;
-                };
-                if !voice::ACOUSTIC.contains(&ci) {
-                    self.train_msg("error", "Грусть и удивление узнаются по словам — записывать не нужно");
-                } else if self.tagger.is_none() {
+                }
+                if self.tagger.is_none() {
                     self.train_msg("error", "Модель звуков не загружена");
                 } else if self.source.is_none() {
                     self.train_msg("error", "Микрофон не запущен");
@@ -466,42 +481,48 @@ impl Worker {
             return;
         };
         let (a, b) = chunk.as_slices();
-        let mut data = Vec::with_capacity(n);
+        let mut data = std::mem::take(&mut self.input);
+        data.clear();
         data.extend_from_slice(a);
         data.extend_from_slice(b);
         chunk.commit_all();
-        for s in data {
+        for (i, &s) in data.iter().enumerate() {
             self.frame.push((s * self.gain).clamp(-1.0, 1.0));
             if self.frame.len() >= self.frame_len {
                 let frame = std::mem::take(&mut self.frame);
-                self.on_frame(&frame);
+                self.on_frame(&frame, Instant::now(), n - i - 1 < self.frame_len);
                 self.frame = frame;
                 self.frame.clear();
             }
         }
+        self.input = data;
     }
 
-    fn on_frame(&mut self, frame: &[f32]) {
-        let now = Instant::now();
+    fn on_frame(&mut self, frame: &[f32], now: Instant, caught_up: bool) {
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt();
         self.db = if rms > 1e-5 {
             (20.0 * rms.log10()).max(-100.0)
         } else {
             -100.0
         };
+        let rise = self.db > self.smooth + 10.0 && self.db > self.cfg.talk_db + 22.0;
         self.update_voice(now);
 
-        let pcm16 = match &self.resampler {
-            Some(r) => r.resample(frame, false),
-            None => frame.to_vec(),
+        let resampled;
+        let pcm16 = if let Some(r) = &self.resampler {
+            resampled = r.resample(frame, false);
+            &resampled[..]
+        } else {
+            frame
         };
+        self.sample_count += pcm16.len() as u64;
         self.ring.extend(pcm16.iter());
-        let extra = self.ring.len().saturating_sub(WINDOW * 2);
+        let extra = self.ring.len().saturating_sub(WINDOW);
         self.ring.drain(..extra);
-        self.track_phrase(&pcm16);
+        self.track_phrase(pcm16);
 
         if let Some(t) = self.training.as_mut() {
-            t.pcm.extend_from_slice(&pcm16);
+            t.pcm.extend_from_slice(pcm16);
             if t.pcm.len() as f32 >= train_seconds(&t.class) * tagger::RATE as f32 {
                 let t = self.training.take().unwrap();
                 self.finish_training(t);
@@ -509,13 +530,10 @@ impl Worker {
         }
 
         // «Активность» чуть ниже порога речи: вздох и смешок бывают тише слов.
-        if self.db > self.cfg.talk_db - 6.0 {
-            self.active_until = now + Duration::from_millis(400);
-        }
-        self.frames_since_tag += 1;
-        if self.frames_since_tag >= TAG_EVERY_FRAMES {
-            self.frames_since_tag = 0;
-            self.tag(now);
+        match self.cadence.tick(self.db > self.cfg.talk_db - 6.0, rise, caught_up) {
+            Step::Wait => {}
+            Step::Reset => self.reset_scores(),
+            Step::Analyze { onset } => self.tag(now, onset),
         }
     }
 
@@ -557,9 +575,9 @@ impl Worker {
     }
 
     fn reset_scores(&mut self) {
-        for e in EMOTIONS {
-            push_hit(self.hits.get_mut(e).unwrap(), false);
-        }
+        self.hits.values_mut().for_each(VecDeque::clear);
+        self.heard.clear();
+        self.familiar = 0.0;
         for v in self.levels.values_mut() {
             *v = 0.0;
         }
@@ -567,38 +585,62 @@ impl Worker {
         self.guess.clear();
     }
 
-    fn tag(&mut self, now: Instant) {
-        let any_on = EMOTIONS.iter().any(|e| self.cfg.emo(e).on) || self.net_shout();
-        let wanted = any_on || self.hub.settings_open();
+    fn tag(&mut self, now: Instant, onset: bool) {
+        let settings = self.hub.settings_open();
+        let by_words = matches!(self.asr_state, AsrState::Ready);
+        let wanted = settings || self.net_shout() || EMOTIONS.iter().any(|e| {
+            self.cfg.emo(e).on && (!by_words || matches!(*e, "laugh" | "sing")
+                || self.model.as_ref().is_some_and(|m| m.has(voice::class_index(e).unwrap())))
+        });
         let Some(tagger) = self.tagger.as_ref() else {
             return;
         };
-        if !wanted || now > self.active_until || self.ring.len() < WINDOW {
-            // Тишина: модель не трогаем, полоски гаснут.
+        if !wanted || self.ring.is_empty() {
             self.reset_scores();
             return;
         }
-        let clip: Vec<f32> = self.ring.iter().skip(self.ring.len() - WINDOW).copied().collect();
-        let probs = tagger.probs(&clip);
+        // Дополняем историю тишиной, чтобы реагировать и в первые две секунды.
+        let clip = self.ring.make_contiguous();
+        let padded;
+        let clip = if clip.len() < WINDOW {
+            let mut buf = vec![0.0; WINDOW];
+            buf[WINDOW - clip.len()..].copy_from_slice(clip);
+            padded = buf;
+            &padded[..]
+        } else { &clip[..] };
+        // На первом окне короткий звук находится у самого края спектрограммы.
+        // Оставляем ему контекст справа без ожидания следующих кадров.
+        // Личная модель всегда получает те же окна, что при обучении.
+        let probs = if onset && self.model.is_none() {
+            let mut context = vec![0.0; WINDOW];
+            let tail = tagger::RATE as usize / 4;
+            context[..WINDOW - tail].copy_from_slice(&clip[tail..]);
+            tagger.probs(&context)
+        } else {
+            tagger.probs(clip)
+        };
         let generic = tagger.group_scores(&probs);
-        self.heard = top_classes(&tagger.names, &probs, 3);
+        if settings { self.heard = top_classes(&tagger.names, &probs, 3); }
 
-        // Личная модель: вероятности сглаживаются по соседним окнам (0,2 с).
+        // Личная модель: вероятности сглаживаются по соседним окнам.
         if let Some(m) = &self.model {
-            let (p, fam) = m.predict_live(&voice::features(&probs, &clip));
+            let features = crate::prosody::cached_features(&mut self.prosody, clip, self.sample_count);
+            let (p, fam) = m.predict_live(&voice::with_prosody(&probs, features));
             self.familiar = fam;
-            let fresh = now - self.last_tag > Duration::from_millis(1200);
+            let fresh = self.post == [0.0; 6] || now - self.last_tag > Duration::from_millis(1200);
             for (s, x) in self.post.iter_mut().zip(p) {
                 *s = if fresh { x } else { 0.5 * *s + 0.5 * x };
             }
-            let mut g: Vec<(String, f32)> = m
-                .classes
-                .iter()
-                .map(|&c| (voice::CLASSES[c].to_string(), (self.post[c] * 100.0).round() / 100.0))
-                .collect();
-            g.sort_by(|a, b| b.1.total_cmp(&a.1));
-            g.truncate(2);
-            self.guess = g;
+            if settings {
+                let mut g: Vec<(String, f32)> = m
+                    .classes
+                    .iter()
+                    .map(|&c| (voice::CLASSES[c].to_string(), (self.post[c] * 100.0).round() / 100.0))
+                    .collect();
+                g.sort_by(|a, b| b.1.total_cmp(&a.1));
+                g.truncate(2);
+                self.guess = g;
+            }
             if let Some(id) = self.phrases.current() {
                 let ps = match &mut self.phrase_sound {
                     Some(ps) if ps.id == id => ps,
@@ -615,7 +657,6 @@ impl Worker {
             }
         }
         self.last_tag = now;
-        let by_words = matches!(self.asr_state, AsrState::Ready);
 
         if self.net_shout() {
             let level = self.post[voice::SHOUT] / post_thr(self.cfg.shout_sens);
@@ -629,24 +670,40 @@ impl Worker {
         for e in EMOTIONS {
             let ec = self.cfg.emo(e);
             let ci = voice::class_index(e).unwrap();
-            if by_words && matches!(e, "sad" | "surprise") {
-                // Только по словам: звук их от обычной речи не отличает.
+            let trained = self.model.as_ref().is_some_and(|m| m.has(ci));
+            let intonation = matches!(e, "sad" | "surprise");
+            if intonation && !trained && by_words {
                 self.levels.insert(e, 0.0);
                 push_hit(self.hits.get_mut(e).unwrap(), false);
                 continue;
             }
-            let trained = self.model.as_ref().is_some_and(|m| m.has(ci));
+
             let level = if trained {
-                self.post[ci] / post_thr(ec.sens)
+                let threshold = post_thr(ec.sens) + if intonation { 0.12 } else { 0.0 };
+                self.post[ci] / threshold
             } else {
                 let sens = ec.sens.clamp(1, 10) as f32;
-                generic[e] / (0.55 - (sens - 1.0) * 0.047)
+                let threshold = if e == "laugh" {
+                    0.22 * 0.80f32.powf(sens - 5.0)
+                } else {
+                    0.55 - (sens - 1.0) * 0.047
+                };
+                generic[e] / threshold
             };
             self.levels.insert(e, level);
             let hits = self.hits.get_mut(e).unwrap();
-            push_hit(hits, ec.on && level >= 1.0);
+            let hit = ec.on && level >= 1.0
+                && (e != "laugh" || trained || tagger.laugh_dominates(&probs, generic[e]));
+            push_hit(hits, hit);
+            let strong = e == "laugh" && if trained {
+                self.post[ci] >= 0.82
+            } else {
+                generic[e] >= 0.30
+            };
+            let count = hits.iter().filter(|h| **h).count();
+            if hit && !strong && count == 1 { self.cadence.confirm(); }
             let need = if e == "sing" { 3 } else { 2 };
-            if hits.iter().filter(|h| **h).count() >= need && best.is_none_or(|(_, l)| level > l) {
+            if hit && (strong || count >= need) && best.is_none_or(|(_, l)| level > l) {
                 best = Some((e, level));
             }
         }
@@ -684,7 +741,7 @@ impl Worker {
             return;
         }
         let active = self.db > self.cfg.talk_db - 6.0;
-        if let Some(d) = self.phrases.push(pcm16, active) {
+        if let Some(d) = self.phrases.push_live(pcm16, active, !self.cfg.swears.on) {
             self.send_phrase(d);
         }
     }
@@ -695,6 +752,13 @@ impl Worker {
             return;
         };
         let sound = self.phrase_sound.take().filter(|ps| ps.id == d.id && ps.tags > 0);
+        // Слова в коротком звуке всё равно не принимают участия в выборе
+        // эмоции. Счётчик и диагностика по-прежнему получают все фразы.
+        if !self.cfg.swears.on && !self.hub.settings_open()
+            && (d.voiced_s < EMO_MIN_VOICED || self.pending.len() >= 2)
+        {
+            return;
+        }
         let ac = match (&self.model, sound) {
             (Some(m), Some(ps)) => {
                 let mut mean = ps.post_sum;
@@ -733,15 +797,14 @@ impl Worker {
                     self.asr = None;
                     return;
                 }
-                AsrMsg::Text { id, text, ms } => self.on_words(id, text, ms),
+                AsrMsg::Text { id, text, ms } => self.on_words(id, text, ms, Instant::now()),
             }
         }
     }
 
-    fn on_words(&mut self, id: u64, text: String, ms: f32) {
-        let Some(st) = self.pending.remove(&id) else {
-            return;
-        };
+    fn on_words(&mut self, id: u64, text: String, ms: f32, now: Instant) {
+        // Очередь статистики эмоций ограничена. Даже при перегрузке не
+        // теряем слова для счётчика, если их статистика уже вытеснена.
         if self.cfg.swears.on && !text.is_empty() {
             let n = self.matcher.count(&text);
             if n > 0 {
@@ -750,16 +813,17 @@ impl Worker {
                 self.publish_swears();
             }
         }
-        let now = Instant::now();
+        let Some(st) = self.pending.remove(&id) else {
+            return;
+        };
         let toks = words::tokens(&text);
         let counts = self.lexicon.count(&toks);
-        let fresh = now - st.ended < WORDS_LATE && st.voiced_s >= EMO_MIN_VOICED;
+        let fresh = st.ended.elapsed() < WORDS_LATE && st.voiced_s >= EMO_MIN_VOICED;
         let decided = words::decide(counts, words::word_count(&toks), st.voiced_s, st.ac.as_ref())
             .filter(|_| fresh);
         let e = decided.filter(|e| self.cfg.emo(e).on);
         if let Some(e) = e {
             self.set_auto(e, now);
-            self.levels.insert(e, 1.0);
         }
         self.said = Some(json!({ "text": text, "e": e, "ms": ms.round() }));
     }
@@ -817,7 +881,8 @@ impl Worker {
                 self.building = None;
                 self.model = model;
                 self.report = report;
-                self.post = [0.0; 6];
+                self.reset_scores();
+                self.phrase_sound = None;
                 if std::mem::take(&mut self.rebuild) {
                     self.start_build();
                 } else {
@@ -929,24 +994,21 @@ impl Worker {
 
     fn publish(&mut self, now: Instant) {
         let emo = self.emotion_now(now);
-        let level = if self.voice == Voice::Quiet {
+        let level = if self.voice == Voice::Quiet || self.cfg.bounce == 0.0 {
             0.0
         } else {
             ((self.db - self.cfg.talk_db) / -self.cfg.talk_db).clamp(0.0, 1.0)
         };
         let level = (level * 20.0).round() / 20.0;
-        let state = json!({ "t": "state", "v": self.voice.name(), "l": level, "e": emo }).to_string();
-        // Голос и эмоция — сразу; одна только громкость — не чаще 20 раз в секунду
-        // (каждое изменение — новый кадр в OBS).
-        let major_change = {
-            let old: serde_json::Value = serde_json::from_str(&self.sent_state).unwrap_or_default();
-            old["v"] != self.voice.name() || old["e"] != emo.as_str()
-        };
-        if state != self.sent_state
-            && (major_change || now - self.sent_at >= Duration::from_millis(50))
+        // Изменение эмоции отправляем сразу, амплитуду — до 12,5 раза в секунду.
+        // В тишине не сериализуем и не разбираем JSON в каждом аудиоколбэке.
+        let major = self.sent_state.as_ref().is_none_or(|(v, e, _)| *v != self.voice || *e != emo);
+        if major || (now - self.sent_at >= Duration::from_millis(80)
+            && self.sent_state.as_ref().is_some_and(|(_, _, l)| *l != level))
         {
-            self.hub.sticky("state", state.clone());
-            self.sent_state = state;
+            let state = json!({ "t": "state", "v": self.voice.name(), "l": level, "e": emo });
+            self.hub.sticky("state", state.to_string());
+            self.sent_state = Some((self.voice, emo.clone(), level));
             self.sent_at = now;
         }
         if self.hub.settings_open() && now - self.meter_at >= Duration::from_millis(80) {
@@ -1103,21 +1165,25 @@ pub fn run_eval() -> Result<(), String> {
     let t0 = Instant::now();
     let (model, rep) = voice::build(&data);
     println!("обучение + проверка за {:.1} с", t0.elapsed().as_secs_f32());
-    if let Some(model) = &model {
+    let classes = voice::model_classes(&data);
+    if rep.overall.is_some() {
         println!("\nзвук, по окнам 2 с:");
         print!("{:>9}", "");
-        for &c in &model.classes {
+        for &c in &classes {
             print!("{:>9}", voice::CLASSES[c]);
         }
         println!("   записей  точность");
-        for &c in &model.classes {
+        for &c in &classes {
             print!("{:>9}", voice::CLASSES[c]);
-            for &o in &model.classes {
+            for &o in &classes {
                 print!("{:>8.0}%", rep.confusion[c][o] * 100.0);
             }
             println!("{:>10}{:>9.0}%", rep.takes[c], rep.acc[c].unwrap_or(0.0) * 100.0);
         }
         println!("средняя точность: {:.0}%", rep.overall.unwrap_or(0.0) * 100.0);
+        let active = model.as_ref().map(|m| m.classes.iter()
+            .map(|&c| voice::CLASSES[c]).collect::<Vec<_>>().join(", "));
+        println!("личная модель в игре: {}", active.as_deref().unwrap_or("выключена"));
     } else {
         println!("звуковой модели нет: нужно минимум {} записи «обычной речи» и ещё одного класса", voice::MIN_TAKES);
     }
@@ -1125,9 +1191,8 @@ pub fn run_eval() -> Result<(), String> {
     let words_model = std::env::var("VOX_WORDS").unwrap_or_else(|_| WORDS_MODEL.into());
     let rec = asr::Recognizer::load(&dir.join(&words_model))?;
     let lex = Lexicon::new(&Config::load().0.words);
-    let classes = voice::model_classes(&data);
     let folds = voice::folds(&data);
-    let fold_models: Vec<voice::Model> = if model.is_some() {
+    let fold_models: Vec<voice::Model> = if rep.overall.is_some() {
         (0..voice::FOLDS)
             .map(|f| voice::fit(&data, &classes, &|ti| folds[ti] != f))
             .collect()

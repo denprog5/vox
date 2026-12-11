@@ -122,6 +122,8 @@ pub struct Config {
     /// Сглаженный RMS дБ: громче (дольше ~0,15 с) — кричит.
     pub shout_db: f32,
     pub bounce: f32,
+    /// Чёрный кот с красными глазами. Отключение возвращает серого кота.
+    pub noir: bool,
     pub breathing: bool,
     pub blink: bool,
     pub emotions: BTreeMap<String, EmoCfg>,
@@ -171,6 +173,7 @@ impl Default for Config {
             talk_db: -45.0,
             shout_db: -14.0,
             bounce: 16.0,
+            noir: true,
             breathing: true,
             blink: true,
             emotions,
@@ -324,6 +327,16 @@ pub fn safe_output_file(p: &std::path::Path) -> bool {
         && !s[2..].contains(':')
         && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
         && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+}
+
+#[cfg(test)]
+#[test]
+fn avatar_choice_persists_and_old_configs_get_noir() {
+    let mut cfg: Config = serde_json::from_str("{}").unwrap();
+    assert!(cfg.noir);
+    cfg.noir = false;
+    let saved = serde_json::to_string(&cfg).unwrap();
+    assert!(!serde_json::from_str::<Config>(&saved).unwrap().noir);
 }
 
 #[cfg(test)]
