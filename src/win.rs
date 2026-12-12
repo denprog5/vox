@@ -30,6 +30,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const APP_NAME: &str = "Vox";
 
+/// Проверяем только перед автоматической установкой. OBS может работать
+/// с отключённым WebSocket, поэтому состояние подключения не подходит.
+pub fn obs_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return true; // При ошибке безопаснее отложить перезапуск.
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        let busy = loop {
+            if ok == 0 {
+                break GetLastError() != ERROR_NO_MORE_FILES;
+            }
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if ["obs64.exe", "obs32.exe", "obs.exe"].iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                break true;
+            }
+            ok = Process32NextW(snapshot, &mut entry);
+        };
+        CloseHandle(snapshot);
+        busy
+    }
+}
+
 /// Сообщение-«будильник» для главного потока. Сами события лежат в `PENDING`:
 /// пока открыто меню трея, модальный цикл Windows выбрасывает thread-сообщения,
 /// а флаг не теряется и обработается на следующем сообщении.

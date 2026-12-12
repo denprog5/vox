@@ -1,9 +1,8 @@
 //! Обновления с GitHub Releases. Поток почти всё время спит: проверка через 15 с после запуска
 //! и потом раз в 6 часов — один HTTPS-запрос через системный WinHTTP (без своих TLS-библиотек).
 //!
-//! Найденное при запуске обновление ставится само (`auto_update`): программа обычно стартует
-//! вместе с Windows или до стрима. Найденное позже только показывается в меню трея и на
-//! странице настроек — перезапуск посреди трансляции никому не нужен.
+//! При включённом автообновлении устанавливаем новые версии, пока OBS закрыт.
+//! Если сеть недоступна или OBS открыт, повторяем проверку через пять минут.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -26,6 +25,7 @@ use crate::win;
 pub const REPO: &str = "denprog5/vox";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FIRST_CHECK: Duration = Duration::from_secs(15);
+const RETRY: Duration = Duration::from_secs(5 * 60);
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Clone, Debug)]
@@ -34,7 +34,6 @@ pub struct Release {
     pub page: String,
     /// Установщик: облегчённый (без модели), если программа уже установлена.
     asset_url: Option<String>,
-    asset_name: String,
     sha256: Option<String>,
 }
 
@@ -77,7 +76,11 @@ impl Updater {
     }
 
     pub fn set_auto(&self, auto: bool) {
-        self.shared.lock().unwrap().auto = auto;
+        let mut state = self.shared.lock().unwrap();
+        if auto && !state.auto {
+            self.thread.unpark();
+        }
+        state.auto = auto;
     }
 
     pub fn check_now(&self) {
@@ -101,9 +104,9 @@ fn run(shared: Arc<Mutex<Shared>>, hub: SharedHub) {
     win::lower_current_thread();
     publish(&hub, None, None);
     let mut found: Option<Release> = None;
-    let mut first = true;
-    thread::park_timeout(FIRST_CHECK);
+    let mut delay = FIRST_CHECK;
     loop {
+        thread::park_timeout(delay);
         let (manual, install, auto) = {
             let mut s = shared.lock().unwrap();
             let r = (s.manual, s.install, s.auto);
@@ -111,49 +114,100 @@ fn run(shared: Arc<Mutex<Shared>>, hub: SharedHub) {
             s.install = false;
             r
         };
-
-        if install && let Some(rel) = &found {
-            install_or_open(rel);
-        } else {
+        delay = INTERVAL;
+        let explicit = manual || install;
+        if !install || found.is_none() {
             if manual {
-                publish(&hub, found.as_ref().map(|r| r.version.as_str()), Some("проверяю…"));
+                publish(&hub, None, Some("проверяю…"));
             }
-            let res = latest();
-            #[cfg(debug_assertions)]
-            eprintln!("[update] {res:?}");
-            match res {
-                Ok(Some(rel)) => {
-                    let ask = manual
-                        && win::ask_yes_no(&format!(
-                            "Вышла версия {} (у вас {VERSION}). Установить сейчас?\n\n\
-                             Vox перезапустится, настройки и счёт сохранятся.",
-                            rel.version
-                        ));
-                    *FOUND.lock().unwrap() = Some(rel.version.clone());
-                    publish(&hub, Some(&rel.version), None);
+            match latest() {
+                Ok(release) => {
+                    found = release;
+                    *FOUND.lock().unwrap() = found.as_ref().map(|r| r.version.clone());
                     win::notify_main(win::EV_REFRESH);
-                    if ask || (first && auto && installed()) {
-                        install_or_open(&rel);
-                    }
-                    found = Some(rel);
-                }
-                Ok(None) => {
-                    publish(&hub, None, Some("это последняя версия"));
-                    if manual {
-                        win::info_box(&format!("У вас последняя версия — {VERSION}."));
-                    }
                 }
                 Err(e) => {
-                    let f = found.as_ref().map(|r| r.version.as_str());
-                    publish(&hub, f, Some("не удалось проверить"));
-                    if manual {
+                    publish(&hub, found.as_ref().map(|r| r.version.as_str()), Some("не удалось проверить"));
+                    if explicit {
                         win::error_box(&format!("Не удалось проверить обновления:\n{e}"));
                     }
+                    if auto && installed() {
+                        delay = RETRY;
+                    }
+                    continue;
                 }
             }
         }
-        first = false;
-        thread::park_timeout(INTERVAL);
+        let Some(rel) = found.as_ref() else {
+            publish(&hub, None, Some("это последняя версия"));
+            if explicit {
+                win::info_box(&format!("У вас последняя версия — {VERSION}."));
+            }
+            continue;
+        };
+        let report = |note| publish(&hub, Some(&rel.version), note);
+        report(None);
+        if manual && !win::ask_yes_no(&format!(
+            "Вышла версия {} (у вас {VERSION}). Установить сейчас?\n\n\
+             Vox перезапустится, настройки и счёт сохранятся.",
+            rel.version
+        )) {
+            continue;
+        }
+        if !installed() {
+            if explicit {
+                win::shell_open(&rel.page);
+            }
+            continue;
+        }
+        if !explicit && !auto {
+            continue;
+        }
+        // Не загружаем пакет во время стрима. Проверяем ещё раз после
+        // скачивания: за это время OBS мог открыться, а настройка измениться.
+        let can_install = || {
+            if explicit {
+                return true;
+            }
+            if !shared.lock().unwrap().auto {
+                report(None);
+                return false;
+            }
+            if win::obs_running() {
+                report(Some("после закрытия OBS"));
+                return false;
+            }
+            true
+        };
+        if !can_install() {
+            delay = RETRY;
+            continue;
+        }
+        report(Some("скачиваю…"));
+        let result = download(rel).and_then(|setup| {
+            if !can_install() {
+                let _ = std::fs::remove_file(setup);
+                return Ok(false);
+            }
+            report(Some("устанавливаю…"));
+            launch_installer(&setup).map(|_| true)
+        });
+        match result {
+            Ok(true) => {
+                win::notify_main(win::EV_QUIT);
+                return;
+            }
+            Ok(false) => delay = RETRY,
+            Err(e) => {
+                report(Some("не удалось обновить"));
+                if explicit {
+                    win::error_box(&format!("Не удалось обновить Vox:\n{e}"));
+                }
+                if auto {
+                    delay = RETRY;
+                }
+            }
+        }
     }
 }
 
@@ -168,40 +222,59 @@ fn publish(hub: &SharedHub, found: Option<&str>, note: Option<&str>) {
     hub.sticky("update", msg.to_string());
 }
 
-fn install_or_open(rel: &Release) {
-    if !installed() || rel.asset_url.is_none() {
-        win::shell_open(&rel.page);
-        return;
-    }
-    match download(rel) {
-        Ok(setup) => {
-            let args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1";
-            if win::shell_open_args(&setup, Some(args)) {
-                // Установщик сам закроет программу, но лучше уйти самим и убрать иконку из трея.
-                win::notify_main(win::EV_QUIT);
-            } else {
-                win::error_box("Не удалось запустить установщик обновления.");
-            }
+/// Установщик пишет маркер только в PrepareToInstall, когда проверена папка
+/// и можно заменять файлы. Если он не запустился или отказался от обновления,
+/// работающее приложение остаётся в трее.
+fn launch_installer(setup: &std::path::Path) -> Result<(), String> {
+    let dir = exe_dir();
+    let marker = setup.with_extension("exe.ready");
+    let mut child = std::process::Command::new(setup)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1", "/VOXWAIT=1"])
+        .arg(format!("/DIR={}", dir.display()))
+        .arg(format!("/VOXDIR={}", dir.display()))
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    loop {
+        if marker.is_file() {
+            let _ = std::fs::remove_file(marker);
+            return Ok(());
         }
-        Err(e) => win::error_box(&format!("Не удалось скачать обновление:\n{e}")),
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            let _ = std::fs::remove_file(setup);
+            return Err(format!("Установщик завершился до замены файлов ({status})."));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
 fn download(rel: &Release) -> Result<PathBuf, String> {
-    let url = rel.asset_url.as_deref().unwrap_or_default();
+    use std::io::Write;
+    let url = rel.asset_url.as_deref().ok_or("нет установщика")?;
+    let want = rel.sha256.as_deref().ok_or("нет контрольной суммы")?;
     let data = http_get(url)?;
-    if let Some(want) = &rel.sha256 {
-        let got = Sha256::digest(&data)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        if !got.eq_ignore_ascii_case(want) {
-            return Err("контрольная сумма файла не совпала".into());
-        }
-    }
-    let path = std::env::temp_dir().join(&rel.asset_name);
-    std::fs::write(&path, &data).map_err(|e| format!("{}: {e}", path.display()))?;
+    verify_digest(&data, want)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let path = std::env::temp_dir().join(format!("Vox-{}-{stamp}.exe", std::process::id()));
+    std::fs::File::create_new(&path).and_then(|mut file| file.write_all(&data))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
+}
+
+fn verify_digest(data: &[u8], want: &str) -> Result<(), String> {
+    let got = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if !got.eq_ignore_ascii_case(want) {
+        return Err("контрольная сумма файла не совпала".into());
+    }
+    Ok(())
+}
+
+fn models_ready(dir: &std::path::Path) -> bool {
+    [
+        "ced-small/model.int8.onnx", "ced-small/class_labels_indices.csv",
+        "zipformer-ru/encoder.int8.onnx", "zipformer-ru/decoder.onnx",
+        "zipformer-ru/joiner.int8.onnx", "zipformer-ru/tokens.txt",
+    ].iter().all(|file| dir.join(file).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
 /// `Ok(None)` — новее нет.
@@ -210,37 +283,38 @@ fn latest() -> Result<Option<Release>, String> {
         "https://api.github.com/repos/{REPO}/releases/latest"
     ))?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    Ok(parse_release(&v, installed()).filter(|r| is_newer(&r.version, VERSION)))
+    let release = parse_release(&v, installed(), models_ready(&exe_dir().join("models")))
+        .ok_or("некорректный ответ GitHub")?;
+    Ok(is_newer(&release.version, VERSION).then_some(release))
 }
 
-fn parse_release(v: &Value, installed: bool) -> Option<Release> {
-    let version = v["tag_name"].as_str()?.trim_start_matches('v').to_string();
-    let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let pick = |prefix: &str| {
-        assets.iter().find(|a| {
-            a["name"]
-                .as_str()
-                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".exe"))
-        })
+fn parse_release(v: &Value, installed: bool, models: bool) -> Option<Release> {
+    let tag = v["tag_name"].as_str()?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let pick = |kind: &str| {
+        let name = format!("Vox-{kind}-{version}.exe");
+        let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+        let a = v["assets"].as_array()?.iter().find(|a| a["name"] == name && a["browser_download_url"] == url)?;
+        let digest = a["digest"].as_str()?.strip_prefix("sha256:")?;
+        (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| (url, digest.to_owned()))
     };
-    // Облегчённый установщик без модели подходит только поверх уже установленной программы.
-    let asset = if installed {
-        pick("Vox-Update-").or_else(|| pick("Vox-Setup-"))
+    let asset = if installed && models {
+        pick("Update").or_else(|| pick("Setup"))
+    } else if installed {
+        pick("Setup")
     } else {
         None
     };
+    let (asset_url, sha256) = asset.unzip();
     Some(Release {
-        page: v["html_url"].as_str().unwrap_or_default().to_string(),
-        asset_url: asset.and_then(|a| a["browser_download_url"].as_str().map(String::from)),
-        asset_name: asset
-            .and_then(|a| a["name"].as_str())
-            .unwrap_or("Vox-Update.exe")
-            .to_string(),
-        sha256: asset
-            .and_then(|a| a["digest"].as_str())
-            .and_then(|d| d.strip_prefix("sha256:"))
-            .map(String::from),
-        version,
+        page: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+        asset_url,
+        sha256,
+        version: version.to_string(),
     })
 }
 
@@ -367,20 +441,40 @@ mod tests {
     }
 
     #[test]
-    fn update_picks_light_installer() {
-        let v = json!({
-            "tag_name": "v1.2.0",
-            "html_url": "https://github.com/x/y/releases/tag/v1.2.0",
-            "assets": [
-                {"name": "Vox-Setup-1.2.0.exe", "browser_download_url": "https://a/setup", "digest": "sha256:aa"},
-                {"name": "Vox-Update-1.2.0.exe", "browser_download_url": "https://a/update", "digest": "sha256:bb"}
-            ]
-        });
-        let r = parse_release(&v, true).unwrap();
-        assert_eq!(r.version, "1.2.0");
-        assert_eq!(r.asset_url.as_deref(), Some("https://a/update"));
-        assert_eq!(r.sha256.as_deref(), Some("bb"));
-        // Не установлено — ставить нечего, только открыть страницу релиза.
-        assert!(parse_release(&v, false).unwrap().asset_url.is_none());
+    fn update_picks_verified_package_for_installed_models() {
+        let asset = |kind: &str| {
+            let name = format!("Vox-{kind}-2.3.1.exe");
+            json!({ "name": name, "digest": format!("sha256:{}", "a".repeat(64)),
+                "browser_download_url": format!("https://github.com/{REPO}/releases/download/v2.3.1/{name}") })
+        };
+        let mut v = json!({"tag_name":"v2.3.1","assets":[asset("Setup"), asset("Update")]});
+        let url = |v: &Value, installed, models| parse_release(v, installed, models).unwrap().asset_url;
+        assert!(url(&v, true, true).unwrap().ends_with("Vox-Update-2.3.1.exe"));
+        assert!(url(&v, true, false).unwrap().ends_with("Vox-Setup-2.3.1.exe"));
+        assert!(url(&v, false, true).is_none());
+        v["assets"][1]["digest"] = Value::Null;
+        assert!(url(&v, true, true).unwrap().ends_with("Vox-Setup-2.3.1.exe"));
+        v["assets"][0]["browser_download_url"] = json!("https://example.com/setup.exe");
+        assert!(url(&v, true, true).is_none());
+    }
+
+    #[test]
+    fn rejects_changed_download() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_digest(b"abc", hash).is_ok());
+        assert!(verify_digest(b"abcd", hash).is_err());
+    }
+
+    #[test]
+    #[ignore = "Проверка опубликованной версии через WinHTTP без запуска установщика"]
+    fn check_public_update() {
+        let body = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")).unwrap();
+        let data = serde_json::from_slice(&body).unwrap();
+        let rel = parse_release(&data, true, true).unwrap();
+        assert_eq!(rel.version, VERSION);
+        assert!(rel.asset_url.as_deref().unwrap().contains("/Vox-Update-"));
+        let setup = download(&rel).unwrap();
+        println!("{}: {} bytes, SHA-256 OK", rel.version, setup.metadata().unwrap().len());
+        std::fs::remove_file(setup).unwrap();
     }
 }

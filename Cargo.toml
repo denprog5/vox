@@ -1,6 +1,6 @@
 [package]
 name = "vox"
-version = "2.3.0"
+version = "2.3.1"
 edition = "2024"
 description = "Vox — голосовой помощник стримера: аватар, эмоции, донаты и счётчик мата, работает в трее"
 license = "MIT"
@@ -17,7 +17,7 @@ sha2 = "0.11.1"
 sherpa-onnx = "2.0.1"
 tray-icon = "0.26.1"
 tungstenite = "0.30.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_Networking_WinHttp"] }
 
 [profile.release]
 opt-level = 3

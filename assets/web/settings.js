@@ -240,7 +240,7 @@
   $("#updBtn").addEventListener("click", () => send({ c: "update", a: updFound ? "install" : "check" }));
   function onUpdate(d) {
     updFound = d.found;
-    $("#updInfo").textContent = d.found ? `версия ${d.version} → вышла ${d.found}` : `версия ${d.version}` + (d.note ? ` · ${d.note}` : "");
+    $("#updInfo").textContent = `Версия ${d.version}` + (d.found ? ` → ${d.found}` : "") + (d.note ? ` · ${d.note}` : "");
     $("#updBtn").textContent = d.found ? `⬇ Установить ${d.found}` : "Проверить";
     $("#updBtn").classList.toggle("primary", !!d.found);
   }

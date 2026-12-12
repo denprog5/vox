@@ -141,7 +141,7 @@ pub struct Config {
     /// Глобальные клавиши Ctrl+Alt+1…5, Ctrl+Alt+0.
     pub hotkeys: bool,
     pub eco_mode: bool,
-    /// Ставить найденное при запуске обновление само.
+    /// Автоматически ставить обновления, пока OBS закрыт.
     pub auto_update: bool,
     pub swears: SwearCfg,
     /// В файле ещё нет раздела `swears` (обновление со старой версии).

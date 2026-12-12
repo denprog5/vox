@@ -101,14 +101,33 @@ begin
 end;
 
 #ifdef UpdateOnly
-// Облегчённый установщик без моделей: только поверх уже установленной программы.
+// Проверяем фактическую папку установки, включая случай, когда Windows
+// потеряла запись удаления, а программа с моделями осталась на месте.
+function HasVox(const Dir: String): Boolean;
+var
+  Root: String;
+begin
+  Root := AddBackslash(Dir);
+  Result := FileExists(Root + '{#AppExe}') and FileExists(Root + 'unins000.exe')
+    and FileExists(Root + 'models\zipformer-ru\encoder.int8.onnx')
+    and FileExists(Root + 'models\zipformer-ru\decoder.onnx')
+    and FileExists(Root + 'models\zipformer-ru\joiner.int8.onnx')
+    and FileExists(Root + 'models\zipformer-ru\tokens.txt')
+    and FileExists(Root + 'models\ced-small\model.int8.onnx')
+    and FileExists(Root + 'models\ced-small\class_labels_indices.csv');
+end;
+
 function InitializeSetup: Boolean;
 var
   Dir: String;
 begin
-  Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppIdGuid}_is1',
-    'InstallLocation', Dir) and FileExists(AddBackslash(Dir) + 'models\zipformer-ru\encoder.int8.onnx')
-    and FileExists(AddBackslash(Dir) + 'models\ced-small\model.int8.onnx');
+  Dir := ExpandConstant('{param:VOXDIR|}');
+  if Dir = '' then
+    RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppIdGuid}_is1',
+      'InstallLocation', Dir);
+  if Dir = '' then
+    Dir := ExpandConstant('{localappdata}\Programs\Vox');
+  Result := HasVox(Dir);
   if not Result then
     SuppressibleMsgBox('Это обновление для уже установленного Vox.' + #13#10 +
       'Для первой установки скачайте Vox-Setup со страницы github.com/denprog5/vox/releases',
@@ -122,8 +141,33 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
-  Uninst: String;
+  Uninst, Ready: String;
 begin
+  #ifdef UpdateOnly
+  if not HasVox(WizardDirValue) then
+  begin
+    Result := 'В выбранной папке нет установленного Vox с моделями.';
+    Exit;
+  end;
+  #endif
+  // Vox 2.3.1+ выходит только после проверки папки и готовности установщика.
+  // Старые версии уже закрылись сами, их запуск не требует маркера.
+  if IsRelaunch and (ExpandConstant('{param:VOXWAIT|0}') = '1') then
+  begin
+    Ready := ExpandConstant('{srcexe}') + '.ready';
+    if not SaveStringToFile(Ready, 'ready', False) then
+    begin
+      Result := 'Не удалось сообщить Vox о готовности обновления.';
+      Exit;
+    end;
+    for Code := 1 to 50 do
+    begin
+      if not FileExists(Ready) then Break;
+      Sleep(100);
+    end;
+    DeleteFile(Ready);
+    Sleep(400);
+  end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#OldExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
   OldAutostart := RegValueExists(HKCU, '{#RunKey}', 'Murlyka');
