@@ -1,6 +1,8 @@
 //! OAuth в системном браузере. Отдельная сессия на каждый сервис.
 //! В конфиг и сообщения аватара не попадают ни токены, ни параметры входа.
+mod history;
 mod live;
+use history::Journal;
 
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, mpsc::Sender};
@@ -51,7 +53,7 @@ impl Provider {
             Self::Da => (
                 "https://www.donationalerts.com/oauth/authorize",
                 "127.0.0.1",
-                "oauth-user-show%20oauth-donation-subscribe",
+                "oauth-user-show%20oauth-donation-subscribe%20oauth-donation-index",
             ),
             Self::Twitch => (
                 "https://id.twitch.tv/oauth2/authorize",
@@ -128,6 +130,7 @@ struct Pending {
 struct Connection {
     provider: Provider,
     pending: Option<Pending>,
+    journal: Journal,
     // После выхода даже запоздавший ответ сети не может вернуть старый токен на диск.
     active: Arc<Mutex<bool>>,
 }
@@ -145,6 +148,7 @@ impl Connections {
                 provider,
                 pending: None,
                 active: Arc::default(),
+                journal: Journal::default(),
             };
             provider.status(&hub, "Не подключено", false, false);
             let path = provider.path();
@@ -281,6 +285,22 @@ impl Connections {
                 };
                 p.status(hub, text, false, false);
             }
+            Some("refresh") if p == Provider::Da => {
+                if *conn.active.lock().unwrap() {
+                    conn.journal.lock().unwrap().refresh = true;
+                } else {
+                    conn.journal
+                        .lock()
+                        .unwrap()
+                        .failed(hub, "Подключите DonationAlerts для загрузки истории.");
+                }
+            }
+            Some("replay") if p == Provider::Da => {
+                let id = v["id"].as_str().unwrap_or_default();
+                if !conn.journal.lock().unwrap().replay(id, hub) {
+                    hub.send(true, &json!({"t":"eventNote","text":"Доната уже нет в списке. Обновите историю."}).to_string());
+                }
+            }
             Some("test") => {
                 let mut event = match v["kind"].as_str() {
                     Some("donation") => {
@@ -303,6 +323,9 @@ impl Connections {
 impl Connection {
     fn stop(&self, hub: &SharedHub) {
         *self.active.lock().unwrap() = false;
+        if self.provider == Provider::Da {
+            self.journal.lock().unwrap().clear(hub);
+        }
         hub.send(
             false,
             &json!({"t":"clearAlerts","service":self.provider.key()}).to_string(),
@@ -315,7 +338,8 @@ impl Connection {
         let active = self.active.clone();
         let hub = hub.clone();
         let provider = self.provider;
-        thread::spawn(move || live::run(provider, auth, hub, active, reply));
+        let journal = self.journal.clone();
+        thread::spawn(move || live::run(provider, auth, hub, active, reply, journal));
     }
 }
 
@@ -335,7 +359,7 @@ mod tests {
             (
                 Provider::Da,
                 "127.0.0.1%3A7710%2Foauth%2Fda",
-                "oauth-donation-subscribe",
+                "oauth-donation-index",
             ),
             (
                 Provider::Twitch,
@@ -363,6 +387,7 @@ mod tests {
             services: [Provider::Da, Provider::Twitch].map(|provider| Connection {
                 provider,
                 active: Arc::default(),
+                journal: Journal::default(),
                 pending: None,
             }),
         };
@@ -384,6 +409,7 @@ mod tests {
             services: [Provider::Da, Provider::Twitch].map(|provider| Connection {
                 provider,
                 active: Arc::default(),
+                journal: Journal::default(),
                 pending: Some(Pending {
                     state: "expected".into(),
                     started: Instant::now(),

@@ -271,11 +271,38 @@
     set({event_reactions: {[el.dataset.event]: el.value}});
     flush();
   });
-  all("[data-test]").forEach(btn => btn.onclick = () => {
+  let overlays = 0;
+  function showAlert(request) {
     tryOn(null);
     flush();
+    $("#eventNote").textContent = overlays ? "Отправлено. Жду показа в оверлее…" : "Сейчас работает только предпросмотр. Проверь источник «Браузер» в OBS.";
+    send({c:"integration", ...request});
+  }
+  $("#checkDonation").onclick = () => showAlert({action:"test",service:"da",kind:"donation"});
+  $("#reloadDonations").onclick = () => {
+    $("#historyState").textContent = "Обновляю список…";
+    send({c:"integration",service:"da",action:"refresh"});
+  };
+  function renderDonations(d) {
+    $("#historyState").textContent = d.note || (d.items.length ? "Сначала новые · повтор виден в эфире" : "В списке пока нет донатов.");
+    const list = $("#donationList");
+    list.replaceChildren(...d.items.map(item => {
+      const row = document.createElement("div"), info = document.createElement("div");
+      const title = document.createElement("b"), stamp = document.createElement("small");
+      row.className = "line split";
+      title.textContent = (item.name || "Аноним") + " · " + item.amount;
+      stamp.textContent = [item.date, "№ " + item.id].filter(Boolean).join(" · ");
+      info.append(title, stamp);
+      const replay = document.createElement("button");
+      replay.textContent = "Повторить";
+      replay.onclick = () => showAlert({action:"replay",service:"da",id:item.id});
+      row.append(info, replay);
+      return row;
+    }));
+  }
+  all("[data-test]").forEach(btn => btn.onclick = () => {
     const kind = btn.dataset.test;
-    send({ c:"integration", action:"test", service:kind === "donation" ? "da" : "twitch", kind });
+    showAlert({ action:"test", service:kind === "donation" ? "da" : "twitch", kind });
   });
 
   function controls() {
@@ -475,6 +502,16 @@
       $("#obsState").textContent = ok ? "OBS подключён" : d.status;
       $("#obsState").classList.toggle("ok", ok);
     }
+    else if (d.t === "donations") renderDonations(d);
+    else if (d.t === "overlays") {
+      overlays = d.count;
+      $("#overlayState").textContent = overlays ? "Оверлей подключён" : "Нет внешнего оверлея";
+      $("#overlayState").className = overlays ? "good" : "warn";
+      if (!overlays) $("#eventNote").textContent = "Открой сцену с источником Vox в OBS. Предпросмотр здесь не учитывается.";
+      else $("#eventNote").textContent = "Тест виден на стриме. Деньги и вход в аккаунт не нужны.";
+    }
+    else if (d.t === "presented") $("#eventNote").textContent = "Оверлей начал показ · " + new Date().toLocaleTimeString("ru-RU");
+    else if (d.t === "eventNote") $("#eventNote").textContent = d.text;
     else if (d.t === "integration") {
       const card = document.querySelector(`[data-service="${d.service}"]`);
       const note = card.querySelector(".serviceStatus");
@@ -539,6 +576,9 @@
     ws.onmessage = m => onMsg(JSON.parse(m.data));
     ws.onclose = () => {
       $("main").inert = true;
+      overlays = 0;
+      $("#donationList").replaceChildren();
+      $("#historyState").textContent = "Войди через DonationAlerts для загрузки истории.";
       $("#quickCopy").disabled = true;
       $("#showObs").disabled = true;
       $("#resetObs").disabled = true;

@@ -118,15 +118,25 @@
 
     <section id="s-don" hidden>
       <div class="heading"><h1>События стрима</h1></div>
+      <div class="panel delivery">
+        <div class="line split"><h2 id="overlayState">Проверяю оверлей…</h2><button class="plain" id="checkDonation">Тест доната</button></div>
+        <p id="eventNote" role="status">Тест виден на стриме. Деньги и вход в аккаунт не нужны.</p>
+      </div>
       <div class="panel service" data-service="da">
         <div class="line split"><h2>DonationAlerts</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
         <p>Донаты</p>
         <p class="serviceStatus" role="status">Проверяю подключение…</p>
         <button type="button" class="primary login wide" disabled>Войти через DonationAlerts</button>
       </div>
+      <div class="panel">
+        <div class="line split"><h2>Последние донаты</h2><button class="plain" id="reloadDonations">Обновить</button></div>
+        <p id="historyState" role="status">Войди через DonationAlerts для загрузки истории.</p>
+        <div id="donationList"></div>
+        <p>«Повторить» снова покажет донат в оверлее Vox. Списаний и отправки в DonationAlerts нет.</p>
+      </div>
       <div class="panel service" data-service="twitch">
         <div class="line split"><h2>Twitch</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
-        <p>Фолловеры, подписки, продления и рейды</p>
+        <p>Фолловеры, подписки (включая подарочные), продления, объявленные в чате, и рейды</p>
         <p class="serviceStatus" role="status">Проверяю подключение…</p>
         <button type="button" class="primary login wide" disabled>Войти через Twitch</button>
       </div>
@@ -178,7 +188,7 @@
   <aside tabindex="-1" aria-label="Предпросмотр">
     <div class="heading"><h2>Предпросмотр</h2><span id="voiceChip">Тишина</span></div>
     <div class="stage">
-      <iframe src="/" title="Аватар в реальном времени" tabindex="-1"></iframe>
+      <iframe src="/?preview" title="Аватар в реальном времени" tabindex="-1"></iframe>
       <div id="localCat" class="ink" data-f="idle" hidden><img alt=""></div>
       <i data-icon="star"></i><i data-icon="star"></i><i data-icon="star"></i>
       <span id="emoChip" hidden></span>

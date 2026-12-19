@@ -139,6 +139,7 @@ fn handle(stream: TcpStream, hub: SharedHub, port: u16) {
             }
             match query {
                 "oauth" => oauth(out, reader, hub),
+                "preview" => websocket(out, reader, Kind::Preview, hub),
                 "settings" => websocket(out, reader, Kind::Settings, hub),
                 _ => websocket(out, reader, Kind::Avatar, hub),
             }
@@ -229,6 +230,12 @@ fn websocket(
                 if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
                     dispatch(&hub, v);
                 }
+            }
+            0x1 if kind == Kind::Avatar && payload == b"presented" => {
+                hub.send(true,r#"{"t":"presented"}"#);
+            }
+            0x1 if kind == Kind::Avatar && payload == b"overflow" => {
+                hub.send(true,r#"{"t":"eventNote","text":"Очередь заполнена. Повторите донат из истории."}"#);
             }
             0x8 => break,
             0x9 => {

@@ -13,6 +13,7 @@ use crate::win;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Avatar,
+    Preview,
     Settings,
 }
 
@@ -54,21 +55,44 @@ impl Hub {
         let (tx, rx) = mpsc::channel();
         // Снимок и регистрация под одной блокировкой с публикацией.
         let sticky = self.sticky.lock().unwrap();
-        for msg in sticky.values() {
+        for (key, msg) in sticky.iter() {
+            if matches!(*key, "donations" | "da" | "twitch") && kind != Kind::Settings {
+                continue;
+            }
             let _ = tx.send(msg.clone());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.clients.lock().unwrap().push((id, kind, tx));
+        let mut clients = self.clients.lock().unwrap();
+        clients.push((id, kind, tx));
+        if kind != Kind::Preview {
+            Self::report_overlay(&clients);
+        }
         if kind == Kind::Settings {
             self.settings_open.fetch_add(1, Ordering::AcqRel);
         }
         (id, rx)
     }
 
+    fn report_overlay(clients: &[(u64, Kind, Sender<String>)]) {
+        let count = clients
+            .iter()
+            .filter(|(_, kind, _)| *kind == Kind::Avatar)
+            .count();
+        let msg = serde_json::json!({"t":"overlays","count":count}).to_string();
+        for (_, kind, tx) in clients {
+            if *kind == Kind::Settings {
+                let _ = tx.send(msg.clone());
+            }
+        }
+    }
+
     pub fn remove(&self, id: u64) {
         let mut c = self.clients.lock().unwrap();
         if let Some(pos) = c.iter().position(|(i, ..)| *i == id) {
             let (_, kind, _) = c.remove(pos);
+            if kind == Kind::Avatar {
+                Self::report_overlay(&c);
+            }
             if kind == Kind::Settings {
                 self.settings_open.fetch_sub(1, Ordering::AcqRel);
             }
@@ -95,7 +119,7 @@ impl Hub {
     pub fn sticky(&self, key: &'static str, msg: String) {
         let mut sticky = self.sticky.lock().unwrap();
         let old = sticky.insert(key, msg.clone());
-        self.send(false, &msg);
+        self.send(matches!(key, "donations" | "da" | "twitch"), &msg);
         drop(sticky);
         if matches!(key, "obs" | "swears") && old.as_deref() != Some(msg.as_str()) {
             win::notify_main(win::EV_REFRESH);
@@ -116,7 +140,7 @@ impl Hub {
         }
         let msg = event.to_string();
         for (_, kind, tx) in self.clients.lock().unwrap().iter() {
-            if *kind == Kind::Avatar {
+            if matches!(kind, Kind::Avatar | Kind::Preview) {
                 let _ = tx.send(msg.clone());
             }
         }
@@ -144,10 +168,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn embedded_preview_is_not_an_external_overlay() {
+        let hub = Hub::default();
+        let (_, settings) = hub.add(Kind::Settings);
+        let (_, preview) = hub.add(Kind::Preview);
+        let (id, overlay) = hub.add(Kind::Avatar);
+        hub.alert(json!({"t":"alert","kind":"follow"}));
+        hub.remove(id);
+        assert!(preview.try_recv().is_ok() && overlay.try_recv().is_ok());
+        let counts: Vec<_> = settings
+            .try_iter()
+            .map(|m| {
+                serde_json::from_str::<Value>(&m).unwrap()["count"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(counts, [0, 1, 0]);
+    }
+
+    #[test]
     fn private_donation_message_never_reaches_browser_without_opt_in() {
         let hub = Hub::default();
         let (_, avatar) = hub.add(Kind::Avatar);
         let (_, settings) = hub.add(Kind::Settings);
+        let _overlay = settings.recv().unwrap();
         let alert = json!({"t":"alert","kind":"donation","message":"private","amount":"20 RUB"});
         for enabled in [false, true, false] {
             hub.sticky(

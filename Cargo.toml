@@ -1,6 +1,6 @@
 [package]
 name = "vox"
-version = "2.4.3"
+version = "2.5.0"
 edition = "2024"
 description = "Vox — голосовой помощник стримера: аватар, эмоции, донаты и счётчик мата, работает в трее"
 license = "MIT"

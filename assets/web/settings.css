@@ -60,6 +60,13 @@ button.plain { min-height: 24px; padding: 0; background: none; border: 0; color:
 .service .serviceStatus { margin: 8px 0 15px }
 .service[data-service="da"] .primary.login { background: #ffad68 }
 .service .login { min-height: 46px }
+.delivery .line { flex-wrap: wrap }
+#eventNote { min-height: 1.5em }
+#donationList { max-height: 260px; overflow-y: auto }
+#donationList .line { margin-top: 10px; padding: 10px 0 0; border-top: 1px solid var(--edge) }
+#donationList b, #donationList small { display: block; overflow-wrap: anywhere; unicode-bidi: plaintext }
+#donationList small { margin-top: 3px; font-variant-numeric: tabular-nums }
+#donationList button { flex-shrink: 0 }
 #eventTests .line { margin-block: 12px }
 #eventTests label { flex: 1 }
 #eventTests select { flex: 0 1 36% }

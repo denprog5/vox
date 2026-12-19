@@ -11,6 +11,7 @@ const OFFLINE: &str = "Нет связи. Повторяю подключени�
 const INVALID: &str = "Неожиданный ответ сервиса. Повторяю подключение…";
 const VALIDATE: &str = "https://id.twitch.tv/oauth2/validate";
 const TWITCH: &str = "wss://eventsub.wss.twitch.tv/ws";
+const DONATIONS: &str = "https://www.donationalerts.com/api/v1/alerts/donations";
 const DA: &str = "wss://centrifugo.donationalerts.com/connection/websocket";
 
 struct Session {
@@ -21,6 +22,9 @@ struct Session {
     save: bool,
     reply: Option<Sender<Value>>,
     seen: VecDeque<String>,
+    journal: Journal,
+    history_at: Option<Instant>,
+    history_ok: bool,
     http: ureq::Agent,
 }
 
@@ -30,6 +34,7 @@ pub(super) fn run(
     hub: SharedHub,
     active: Arc<Mutex<bool>>,
     reply: Option<Sender<Value>>,
+    journal: Journal,
 ) {
     let mut s = Session {
         provider,
@@ -37,6 +42,9 @@ pub(super) fn run(
         hub,
         active,
         save: reply.is_some(),
+        journal,
+        history_at: None,
+        history_ok: false,
         reply,
         seen: VecDeque::new(),
         http: ureq::AgentBuilder::new()
@@ -46,19 +54,28 @@ pub(super) fn run(
     };
     let mut delay = 3;
     while s.running() {
-        s.status("Подключаюсь…", false);
+        if !s.history_ok {
+            s.status("Подключаюсь…", false);
+        }
+        if provider == Provider::Da {
+            s.sync_history(false);
+        }
         let start = Instant::now();
         let result = match provider {
             Provider::Da => s.donations(),
             Provider::Twitch => s.twitch(),
         };
         if let Err(message) = result {
-            s.status(message, false);
-            if let Some(reply) = s.reply.take() {
-                let _ = reply.send(json!({"ok":false,"text":message}));
-            }
-            if message == ACCESS {
-                break;
+            if s.history_ok {
+                s.connected("Донаты через историю · восстанавливаю прямую связь", true);
+            } else {
+                s.status(message, false);
+                if let Some(reply) = s.reply.take() {
+                    let _ = reply.send(json!({"ok":false,"text":message}));
+                }
+                if message == ACCESS && provider == Provider::Twitch {
+                    break;
+                }
             }
         }
         if start.elapsed().as_secs() > 60 {
@@ -69,6 +86,9 @@ pub(super) fn run(
                 return;
             }
             thread::sleep(Duration::from_secs(1));
+            if provider == Provider::Da {
+                s.sync_history(false);
+            }
         }
         delay = (delay * 2).min(60);
     }
@@ -155,9 +175,61 @@ impl Session {
         serde_json::from_reader(response.into_reader().take(1 << 20)).map_err(|_| INVALID)
     }
 
+    fn sync_history(&mut self, live: bool) {
+        let age = self
+            .history_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(u64::MAX);
+        let interval = if live { 30 } else { 10 };
+        {
+            let mut journal = self.journal.lock().unwrap();
+            if age < 2 || (age < interval && !journal.refresh) {
+                return;
+            }
+            journal.refresh = false;
+        }
+        let response = self.request(DONATIONS, None);
+        self.history_at = Some(Instant::now());
+        let Ok(active) = self.active.lock() else {
+            return;
+        };
+        if !*active {
+            return;
+        }
+        let mut history = self.journal.lock().unwrap();
+        let was_ok = self.history_ok;
+        self.history_ok = false;
+        match response {
+            Ok(ref body) if body["data"].is_array() => {
+                let batch = body["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(donation)
+                    .collect();
+                history.sync(batch, &self.hub);
+                self.history_ok = true;
+            }
+            Err(ACCESS) => history.failed(
+                &self.hub,
+                "Для доступа к истории войдите через DonationAlerts заново.",
+            ),
+            _ => history.failed(
+                &self.hub,
+                "История временно недоступна. Повторю автоматически.",
+            ),
+        }
+        drop(history);
+        drop(active);
+        if !live && self.history_ok && !was_ok {
+            self.connected("Донаты через историю · подключаю прямые события", true);
+        }
+    }
+
     fn donations(&mut self) -> Result<()> {
         let profile = self.request("https://www.donationalerts.com/api/v1/user/oauth", None)?;
         let user = &profile["data"];
+        let login = user["code"].as_str().unwrap_or_default();
         let channel = format!("$alerts:donation_{}", user["id"].as_u64().ok_or(INVALID)?);
         let token = user["socket_connection_token"].as_str().ok_or(INVALID)?;
         let mut ws = socket(DA)?;
@@ -171,6 +243,9 @@ impl Session {
         let mut last_received = Instant::now();
         let handshake = Instant::now();
         while self.running() {
+            if ready {
+                self.sync_history(true);
+            }
             if last_received.elapsed().as_secs() > 75
                 || (!ready && handshake.elapsed().as_secs() > 20)
             {
@@ -211,14 +286,17 @@ impl Session {
                     }
                     _ if subscribed && !ready && subscription_confirmed(&v, &channel) => {
                         ready = true;
-                        self.connected("Донаты подключены", true);
+                        self.connected(&format!("Донаты подключены · {login}"), true);
                     }
                     _ if ready && result["channel"] == channel => {
                         if result["type"] == 3 {
                             return Err(OFFLINE);
                         }
                         if let Some((id, event)) = publication(result) {
-                            self.emit(id, event);
+                            let active = self.active.lock().unwrap();
+                            if *active {
+                                self.journal.lock().unwrap().live(id, event, &self.hub);
+                            }
                         }
                     }
                     _ if v == json!({}) => ws.send(Message::text("{}")).map_err(|_| OFFLINE)?,
@@ -229,16 +307,19 @@ impl Session {
         Ok(())
     }
 
-    fn validate(&self) -> Result<String> {
+    fn validate(&self) -> Result<(String, String)> {
         let valid = self.request(VALIDATE, None)?;
         if valid["client_id"] != self.auth.client {
             return Err(ACCESS);
         }
-        valid["user_id"].as_str().map(str::to_owned).ok_or(ACCESS)
+        Ok((
+            valid["user_id"].as_str().ok_or(ACCESS)?.to_owned(),
+            valid["login"].as_str().unwrap_or_default().to_owned(),
+        ))
     }
 
     fn twitch(&mut self) -> Result<()> {
-        let uid = self.validate()?;
+        let (uid, login) = self.validate()?;
         let mut checked = Instant::now();
         let (mut ws, id, mut timeout) = self.welcome(TWITCH)?;
         let mut missing = vec![];
@@ -274,8 +355,8 @@ impl Session {
                 "https://api.twitch.tv/helix/eventsub/subscriptions",
                 Some(body),
             ) {
-                Ok(_) => {}
-                Err(ACCESS | INVALID) => missing.push(label),
+                Ok(body) if confirmed_twitch(&body, kind, &id) => {}
+                Ok(_) | Err(ACCESS | INVALID) => missing.push(label),
                 Err(e) => return Err(e),
             }
         }
@@ -283,20 +364,20 @@ impl Session {
             return Err(ACCESS);
         }
         if missing.is_empty() {
-            self.connected("Twitch подключён", true);
+            self.connected(
+                &format!("Twitch · {login} · все 4 события подключены"),
+                true,
+            );
         } else {
             self.connected(
-                &format!(
-                    "Twitch подключён частично. Недоступны — {}",
-                    missing.join(", ")
-                ),
+                &format!("Twitch · {login} · недоступны — {}", missing.join(", ")),
                 false,
             );
         }
         let mut last = Instant::now();
         while self.running() {
             if checked.elapsed().as_secs() >= 3500 {
-                if self.validate()? != uid {
+                if self.validate()?.0 != uid {
                     return Err(ACCESS);
                 }
                 checked = Instant::now();
@@ -435,8 +516,19 @@ fn donation(d: &Value) -> Option<(String, Value)> {
     Some((
         id,
         json!({"t":"alert","kind":"donation","name":d["username"].as_str().unwrap_or(""),
-        "amount":format!("{amount} {currency}"),"message":message.chars().take(180).collect::<String>()}),
+        "date":d["created_at"].as_str().unwrap_or(""),"amount":format!("{amount} {currency}"),"message":message.chars().take(180).collect::<String>()}),
     ))
+}
+
+fn confirmed_twitch(body: &Value, kind: &str, session: &str) -> bool {
+    body["data"].as_array().is_some_and(|items| {
+        items.iter().any(|entry| {
+            entry["status"] == "enabled"
+                && entry["type"] == kind
+                && entry["transport"]["method"] == "websocket"
+                && entry["transport"]["session_id"] == session
+        })
+    })
 }
 
 fn twitch_event(v: &Value) -> Option<(String, Value)> {
@@ -451,7 +543,7 @@ fn twitch_event(v: &Value) -> Option<(String, Value)> {
     };
     Some((
         id,
-        json!({"t":"alert","kind":kind,"name":name.as_str()?,"viewers":e["viewers"].as_u64()}),
+        json!({"t":"alert","kind":kind,"name":name.as_str()?,"gift":e["is_gift"]==true,"viewers":e["viewers"].as_u64()}),
     ))
 }
 
@@ -518,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn twitch_requires_enabled_subscription_in_current_session() {
+        for kind in [
+            "channel.follow",
+            "channel.subscribe",
+            "channel.subscription.message",
+            "channel.raid",
+        ] {
+            let mut response = json!({"data":[{"type":kind,"status":"enabled","transport":{"method":"websocket","session_id":"abc"}}]});
+            assert!(confirmed_twitch(&response, kind, "abc"));
+            assert!(!confirmed_twitch(&response, kind, "old"));
+            response["data"][0]["status"] = "authorization_revoked".into();
+            assert!(!confirmed_twitch(&response, kind, "abc"));
+        }
+        assert!(!confirmed_twitch(
+            &json!({"data":[]}),
+            "channel.follow",
+            "abc"
+        ));
+    }
+
+    #[test]
     fn twitch_notification_types() {
         for (subscription, kind) in [
             ("channel.follow", "follow"),
@@ -548,6 +661,9 @@ mod tests {
             },
             active: Arc::new(Mutex::new(true)),
             save: false,
+            journal: Journal::default(),
+            history_at: None,
+            history_ok: false,
             reply: Some(tx),
             seen: VecDeque::new(),
             http: ureq::AgentBuilder::new().build(),
@@ -573,6 +689,9 @@ mod tests {
             },
             active: Arc::new(Mutex::new(true)),
             save: false,
+            journal: Journal::default(),
+            history_at: None,
+            history_ok: false,
             reply: None,
             seen: VecDeque::new(),
             http: ureq::AgentBuilder::new().build(),

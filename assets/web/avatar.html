@@ -159,7 +159,7 @@
     const lines = {
       donation: `${clean(event.amount, 16)}! Спасибо, ${name}!`,
       follow: `${name}, спасибо за фоллов!`,
-      sub: `${name}, спасибо за подписку!`,
+      sub: event.gift ? `${name}, у тебя подарочная подписка!` : `${name}, спасибо за подписку!`,
       resub: `${name}, спасибо за продление!`,
       raid: `${name}, спасибо за рейд! +${event.viewers || 0}`
     };
@@ -167,6 +167,7 @@
     speech.lastElementChild.textContent = event.kind === "donation" && cfg.donation_messages ? clean(event.message, 58) : "";
     reaction = cfg.event_reactions?.[event.kind] || "idle";
     render();
+    if (overlaySocket?.readyState === 1) overlaySocket.send("presented");
     timer = setTimeout(nextAlert, Math.min(30, Math.max(2, cfg.eat_seconds || 7)) * 1000);
   }
 
@@ -201,8 +202,11 @@
     }, 2500 + Math.random() * 4000);
   })();
 
+  let overlaySocket;
   function connect() {
-    const ws = new WebSocket(`ws://${location.host}/ws`);
+    const preview = window.self !== window.top && location.search === "?preview";
+    const ws = new WebSocket(`ws://${location.host}/ws${preview ? "?preview" : ""}`);
+    if (!preview) overlaySocket = ws;
     ws.onmessage = (m) => {
       const d = JSON.parse(m.data);
       if (d.t === "state") { st = d; render(); }
@@ -214,6 +218,7 @@
       }
       else if (d.t === "alert") {
         if (queue.length < 20) queue.push(d);
+        else if (!preview && ws.readyState === 1) ws.send("overflow");
         if (!reaction) nextAlert();
       }
       else if (d.t === "cfg") {
