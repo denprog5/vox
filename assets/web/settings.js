@@ -168,9 +168,10 @@
   });
   function fill() {
     showSkin();
-    for (const id of ["mic_gain_db", "talk_db", "shout_db", "donation_db", "eat_seconds", "bounce"]) $("#" + id).value = cfg[id];
-    for (const id of ["listening", "hotkeys", "breathing", "blink", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
+    for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce"]) $("#" + id).value = cfg[id];
+    for (const id of ["listening", "hotkeys", "breathing", "blink", "donation_messages", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
     $("#shout_sens").value = cfg.shout_sens;
+    all("[data-event]").forEach(el => el.value = cfg.event_reactions[el.dataset.event]);
     for (const k in EMO) {
       document.querySelector(`[data-on=${k}]`).checked = cfg.emotions[k].on;
       const s = document.querySelector(`[data-sens=${k}]`); if (s) s.value = cfg.emotions[k].sens;
@@ -190,10 +191,9 @@
   function labels() {
     $("#mic_gain_dbV").textContent = "+" + cfg.mic_gain_db + " дБ";
     $("#talk_dbV").textContent = cfg.talk_db + " дБ"; $("#shout_dbV").textContent = cfg.shout_db + " дБ";
-    $("#donation_dbV").textContent = cfg.donation_db + " дБ"; $("#eat_secondsV").textContent = cfg.eat_seconds + " с";
+    $("#eat_secondsV").textContent = cfg.eat_seconds + " с";
     $("#bounceV").textContent = cfg.bounce + " px";
     $("#micMeter .t").style.left = pct(cfg.talk_db); $("#micMeter .s").style.left = pct(cfg.shout_db);
-    $("#donMeter .t").style.left = pct(cfg.donation_db);
     for (const k in EMO) { const v = document.querySelector(`[data-sv=${k}]`); if (v) v.textContent = cfg.emotions[k].sens; }
     $("#talkMark").textContent = cfg.talk_db + " дБ";
     $("#shoutMark").textContent = cfg.shout_db + " дБ";
@@ -201,7 +201,7 @@
   }
 
   // ---------- inputs
-  for (const id of ["mic_gain_db", "talk_db", "shout_db", "donation_db", "eat_seconds", "bounce"]) {
+  for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce"]) {
     $("#" + id).addEventListener("input", (e) => {
       cfg[id] = +e.target.value;
       const patch = { [id]: cfg[id] };
@@ -209,7 +209,7 @@
       labels(); set(patch);
     });
   }
-  for (const id of ["listening", "hotkeys", "breathing", "blink", "autostart", "auto_update"]) {
+  for (const id of ["listening", "hotkeys", "breathing", "blink", "donation_messages", "autostart", "auto_update"]) {
     $("#" + id).addEventListener("change", (e) => { cfg[id] = e.target.checked; set({ [id]: cfg[id] }); controls(); });
   }
   document.querySelectorAll("[data-on]").forEach((el) => el.addEventListener("change", () => {
@@ -253,7 +253,30 @@
   }
   $("#shout_sens").addEventListener("input", (e) => { cfg.shout_sens = +e.target.value; labels(); set({ shout_sens: cfg.shout_sens }); });
   $("#mic").addEventListener("change", (e) => { set({ device: e.target.value || null }); micWarn(e.target.value); });
-  $("#donation_source").addEventListener("change", (e) => set({ donation_source: e.target.value }));
+  for (const card of all("[data-service]")) {
+    const service = card.dataset.service;
+    card.querySelector(".login").onclick = () => send({ c:"integration", action:"login", service });
+    card.querySelector(".logout").onclick = () => send({ c:"integration", action:"logout", service });
+  }
+
+  const events = {donation:"Донат", follow:"Фоллов", sub:"Подписка", resub:"Продление", raid:"Рейд"};
+  const reactions = {...EMO, eat:"Еда", talk:"Речь", shout:"Крик", idle:"Покой"};
+  $("#eventTests").innerHTML = Object.entries(events).map(([kind, label]) =>
+    `<div class="line"><label for="event-${kind}">${label}</label>
+      <select id="event-${kind}" data-event="${kind}">${Object.entries(reactions).map(([key, title]) =>
+        `<option value="${key}">${title}</option>`).join("")}</select>
+      <button data-test="${kind}" aria-label="Проверить в OBS · ${label}">Проверить</button></div>`).join("");
+  all("[data-event]").forEach(el => el.onchange = () => {
+    cfg.event_reactions[el.dataset.event] = el.value;
+    set({event_reactions: {[el.dataset.event]: el.value}});
+    flush();
+  });
+  all("[data-test]").forEach(btn => btn.onclick = () => {
+    tryOn(null);
+    flush();
+    const kind = btn.dataset.test;
+    send({ c:"integration", action:"test", service:kind === "donation" ? "da" : "twitch", kind });
+  });
 
   function controls() {
     const active = ready && cfg?.listening;
@@ -451,11 +474,18 @@
       const ok = d.status === "ok";
       $("#obsState").textContent = ok ? "OBS подключён" : d.status;
       $("#obsState").classList.toggle("ok", ok);
-      const cur = cfg?.donation_source || "";
-      const list = d.inputs || [];
-      if (cur && !list.includes(cur)) list.unshift(cur);
-      $("#donation_source").innerHTML = [`<option value="">— выключено —</option>`,
-        ...list.map((n) => `<option value="${esc(n)}"${n === cur ? " selected" : ""}>${esc(n)}</option>`)].join("");
+    }
+    else if (d.t === "integration") {
+      const card = document.querySelector(`[data-service="${d.service}"]`);
+      const note = card.querySelector(".serviceStatus");
+      note.textContent = d.text;
+      note.classList.toggle("good", d.ok);
+      card.querySelector(".logout").hidden = !d.canLogout;
+      const login = card.querySelector(".login");
+      const title = card.querySelector("h2").textContent;
+      login.disabled = false;
+      login.textContent = d.ok ? "Сменить аккаунт" : "Войти через " + title;
+      login.classList.toggle("primary", !d.ok);
     }
     else if (d.t === "train") onTrain(d);
     else if (d.t === "swears") onSwears(d);
@@ -472,9 +502,8 @@
   const VOICE = { quiet: "Тишина", talk: "Речь", shout: "Крик" };
   function meter(d) {
     if (document.hidden) return;
-    if (page === "s-voice" || page === "s-don") {
-      const mic = page === "s-voice";
-      const id = mic ? "#mic" : "#don", db = mic ? d.db : d.don;
+    if (page === "s-voice") {
+      const id = "#mic", db = d.db;
       $(id + "Meter i").style.width = pct(db);
       $(id + "Db").textContent = db > -99 ? db.toFixed(0) + " дБ" : "—";
     }

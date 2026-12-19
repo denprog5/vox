@@ -17,12 +17,13 @@ pub enum Kind {
 }
 
 /// Команды от страницы настроек.
-#[derive(Debug)]
 pub enum Cmd {
     /// Частичные настройки (JSON-объект с полями `Config`).
     Set(Value),
     /// Эмоция вручную: имя или "none"; "eat" — еда.
     Emotion(String),
+    Integration(Value),
+    OAuth(Value, Sender<Value>),
     /// Записать пример для обучения.
     Train(String),
     /// Удалить примеры класса.
@@ -51,7 +52,9 @@ pub type SharedHub = Arc<Hub>;
 impl Hub {
     pub fn add(&self, kind: Kind) -> (u64, Receiver<String>) {
         let (tx, rx) = mpsc::channel();
-        for msg in self.sticky.lock().unwrap().values() {
+        // Снимок и регистрация под одной блокировкой с публикацией.
+        let sticky = self.sticky.lock().unwrap();
+        for msg in sticky.values() {
             let _ = tx.send(msg.clone());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -90,10 +93,32 @@ impl Hub {
     /// Разослать и запомнить для новых страниц. Состояние OBS и счётчик мата показывает ещё
     /// и меню в трее — при их изменении будим главный поток.
     pub fn sticky(&self, key: &'static str, msg: String) {
+        let mut sticky = self.sticky.lock().unwrap();
+        let old = sticky.insert(key, msg.clone());
         self.send(false, &msg);
-        let old = self.sticky.lock().unwrap().insert(key, msg.clone());
+        drop(sticky);
         if matches!(key, "obs" | "swears") && old.as_deref() != Some(msg.as_str()) {
             win::notify_main(win::EV_REFRESH);
+        }
+    }
+
+    // Донат не должен попадать в браузер даже скрытым, если текст выключен.
+    pub fn alert(&self, mut event: Value) {
+        let sticky = self.sticky.lock().unwrap();
+        if event["kind"] == "donation" {
+            let enabled = sticky
+                .get("cfg")
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .is_some_and(|v| v["cfg"]["donation_messages"] == true);
+            if !enabled {
+                event.as_object_mut().unwrap().remove("message");
+            }
+        }
+        let msg = event.to_string();
+        for (_, kind, tx) in self.clients.lock().unwrap().iter() {
+            if *kind == Kind::Avatar {
+                let _ = tx.send(msg.clone());
+            }
         }
     }
 
@@ -110,5 +135,31 @@ impl Hub {
 
     pub fn take_cmds(&self) -> Vec<Cmd> {
         self.cmds.lock().unwrap().drain(..).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn private_donation_message_never_reaches_browser_without_opt_in() {
+        let hub = Hub::default();
+        let (_, avatar) = hub.add(Kind::Avatar);
+        let (_, settings) = hub.add(Kind::Settings);
+        let alert = json!({"t":"alert","kind":"donation","message":"private","amount":"20 RUB"});
+        for enabled in [false, true, false] {
+            hub.sticky(
+                "cfg",
+                json!({"t":"cfg","cfg":{"donation_messages":enabled}}).to_string(),
+            );
+            hub.alert(alert.clone());
+            let _cfg = avatar.recv().unwrap();
+            let received: Value = serde_json::from_str(&avatar.recv().unwrap()).unwrap();
+            assert_eq!(received.get("message").is_some(), enabled);
+            assert_eq!(received["amount"], "20 RUB");
+            assert_eq!(settings.try_iter().count(), 1);
+        }
     }
 }

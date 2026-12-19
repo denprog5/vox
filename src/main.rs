@@ -3,6 +3,7 @@
 //! Vox — голосовой помощник стримера. Трей + микрофон → громкость, распознавание звуков и слов →
 //! состояние аватара (страница, которую показывает OBS), эмоции, донаты и счётчик мата.
 
+mod alerts;
 mod asr;
 mod audio;
 mod config;
@@ -71,7 +72,7 @@ const RESET_TITLES: [(ResetMode, &str); 3] = [
 ];
 const AUTHOR_URL: &str = "https://www.twitch.tv/banshee_nt";
 
-/// Список, который меняется на ходу (микрофоны, источники OBS): галочки + значение пункта.
+/// Список, который меняется на ходу (микрофоны): галочки + значение пункта.
 struct Choice {
     sub: Submenu,
     items: Vec<(CheckMenuItem, Option<String>)>,
@@ -140,8 +141,7 @@ struct Menus {
     sw_modes: Vec<(CheckMenuItem, ResetMode)>,
     sw_folder: MenuItem,
     sw_copy: MenuItem,
-    donation: Choice,
-    donation_hint: MenuItem,
+    events: MenuItem,
     autostart: CheckMenuItem,
     update: MenuItem,
     author: MenuItem,
@@ -154,6 +154,7 @@ struct App {
     model: SharedModel,
     engine: Engine,
     obs: ObsClient,
+    alerts: alerts::Connections,
     capture: Option<audio::Capture>,
     capture_note: Option<String>,
     capture_suspended: bool,
@@ -223,6 +224,7 @@ fn main() {
         .expect("tray icon");
 
     let mut app = App {
+        alerts: alerts::Connections::new(hub.clone(), cfg.port),
         cfg,
         hub,
         model,
@@ -337,8 +339,7 @@ fn build_menu(cfg: &Config) -> Menus {
             .collect(),
         sw_folder: MenuItem::new("Открыть папку с файлом для OBS", true, None),
         sw_copy: MenuItem::new("Скопировать путь к файлу", true, None),
-        donation: Choice::new("Донат-алерты"),
-        donation_hint: MenuItem::new("Список источников — когда OBS подключён", false, None),
+        events: MenuItem::new("События стрима", true, None),
         autostart: CheckMenuItem::new(
             "Запускать вместе с Windows",
             true,
@@ -377,7 +378,6 @@ fn build_menu(cfg: &Config) -> Menus {
     ]);
 
     fill_mics(&mut m, cfg);
-    fill_donation(&mut m, cfg, &[]);
 
     let _ = m.menu.append_items(&[
         &m.status,
@@ -391,7 +391,7 @@ fn build_menu(cfg: &Config) -> Menus {
         &m.mic.sub,
         &emotions,
         &swears,
-        &m.donation.sub,
+        &m.events,
         &sep(),
         &m.autostart,
         &m.update,
@@ -407,23 +407,6 @@ fn fill_mics(m: &mut Menus, cfg: &Config) {
     m.mic.shown.clear(); // «Обновить список» — всегда пересобираем
     m.mic.fill(values, &[&m.mic_sep, &m.mic_refresh]);
     m.mic.check(cfg.device.as_deref());
-}
-
-fn fill_donation(m: &mut Menus, cfg: &Config, inputs: &[String]) {
-    let mut values = vec![("Выключено".to_string(), Some(String::new()))];
-    let mut list: Vec<String> = inputs.to_vec();
-    if !cfg.donation_source.is_empty() && !list.contains(&cfg.donation_source) {
-        list.insert(0, cfg.donation_source.clone());
-    }
-    values.extend(list.into_iter().map(|n| (n.clone(), Some(n))));
-    let keys: Vec<Option<String>> = values.iter().map(|(_, v)| v.clone()).collect();
-    if keys != m.donation.shown || m.donation.items.is_empty() {
-        // подсказка «когда OBS подключён» — только при пустом списке источников
-        let _ = m.donation.sub.remove(&m.donation_hint);
-        let hint: &[&dyn IsMenuItem] = if inputs.is_empty() { &[&m.donation_hint] } else { &[] };
-        m.donation.fill(values, hint);
-    }
-    m.donation.check(Some(cfg.donation_source.as_str()));
 }
 
 impl App {
@@ -467,8 +450,8 @@ impl App {
             }
         } else if id == m.sw_copy.id() {
             win::copy_text(&self.cfg.swears.output_file.display().to_string());
-        } else if let Some(src) = m.donation.find(id) {
-            self.apply_patch(json!({ "donation_source": src.unwrap_or_default() }));
+        } else if id == m.events.id() {
+            win::shell_open(format!("{}#s-don", settings_url(&self.cfg)));
         } else if id == m.autostart.id() {
             let on = !win::autostart_enabled();
             if !win::set_autostart(on) {
@@ -488,6 +471,8 @@ impl App {
 
     fn on_cmd(&mut self, c: Cmd) {
         match c {
+            Cmd::Integration(v) => self.alerts.command(&v),
+            Cmd::OAuth(v, reply) => self.alerts.callback(&v, reply),
             Cmd::Set(v) => self.apply_patch(v),
             Cmd::Emotion(e) => self.engine.send(Ctrl::Manual(e)),
             Cmd::Train(e) => self.engine.send(Ctrl::Train(e)),
@@ -661,15 +646,7 @@ impl App {
     /// Галочки и строки состояния в меню трея — по настройкам и последним данным.
     fn sync_menu(&mut self) {
         let obs = self.hub.last("obs");
-        let inputs: Vec<String> = obs
-            .as_ref()
-            .and_then(|v| v["inputs"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        let cfg = self.cfg.clone();
-        fill_donation(&mut self.menus, &cfg, &inputs);
+        let cfg = &self.cfg;
         let m = &self.menus;
         m.listen.set_checked(cfg.listening);
         m.autostart.set_checked(win::autostart_enabled());

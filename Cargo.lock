@@ -2163,8 +2163,11 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -2248,7 +2251,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vox"
-version = "2.3.1"
+version = "2.4.3"
 dependencies = [
  "base64 0.23.1",
  "cpal",
@@ -2261,6 +2264,7 @@ dependencies = [
  "sherpa-onnx",
  "tray-icon",
  "tungstenite",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

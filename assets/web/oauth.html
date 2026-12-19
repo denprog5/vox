@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Вход в Vox</title>
+<meta name="referrer" content="no-referrer">
+<style>
+body { max-width:32rem; margin:15vh auto; padding:24px; background:#101116; color:#f4f4fa; font:18px/1.5 "Segoe UI",sans-serif }
+a { color:#b7a4ff }
+</style>
+<h1>Vox</h1>
+<p>Завершаю вход…</p>
+<a href="/settings#s-don">Вернуться к событиям стрима</a>
+<script>
+(() => {
+  const args = new URLSearchParams(location.hash.slice(1) || location.search);
+  const service = location.pathname.split("/").pop();
+  history.replaceState(null, "", location.pathname);
+  const state = args.get("state"), token = args.get("access_token");
+  const note = document.querySelector("p");
+  if (!state) {
+    note.textContent = "Нет подтверждения запроса. Начните вход заново из Vox.";
+    return;
+  }
+  const ws = new WebSocket("ws://" + location.host + "/ws?oauth");
+  const title = service === "da" ? "DonationAlerts" : "Twitch";
+  document.querySelector("h1").textContent = title + " · Vox";
+  const finish = text => {
+    clearTimeout(timeout);
+    note.textContent = text;
+    ws.onclose = null;
+    ws.close();
+  };
+  const timeout = setTimeout(() => finish("Проверьте статус подключения в Vox."), 30000);
+  ws.onclose = () => finish("Нет связи с Vox. Откройте приложение и повторите вход.");
+  ws.onopen = () => ws.send(JSON.stringify({ service, state, token }));
+  ws.onmessage = ({ data }) => {
+    const status = JSON.parse(data);
+    finish(status.text);
+    if (status.ok) window.close();
+  };
+})();
+</script>
+</html>

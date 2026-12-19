@@ -14,7 +14,35 @@
      плавного перехода: кадр только на новое значение громкости (не чаще 20 раз в секунду). */
   #bob { width: 90vmin; height: 90vmin; will-change: transform; }
   #cat { position: relative; width: 100%; height: 100%; transform-origin: 50% 100%; will-change: transform; }
-  .noir #bob { margin-bottom: -6vmin; transform-origin: 50% 100% }
+  .noir #bob { margin-bottom: 2vmin; width: 85vmin; height: 85vmin }
+  .noir #cat { transform-origin: 50% 82% }
+  .noir .a-sing #cat { transform-origin: 50% 94% }
+  #speech {
+    display: none; position: absolute; z-index: 1;
+    left: calc(50% - 46vmin); bottom: 69vmin; width: 79vmin; box-sizing: border-box;
+    background: #fffaf0; color: #141216; border: .85vmin solid #151217;
+    border-radius: 6vmin; padding: 2.4vmin 4vmin 2.9vmin;
+    filter: drop-shadow(.75vmin 1vmin 0 #171219);
+    font: 800 4.45vmin/1.12 "Segoe UI", sans-serif; text-align: center;
+    overflow-wrap: anywhere;
+  }
+  #speech::after {
+    content: ""; position: absolute; width: 6vmin; height: 5vmin; bottom: -3.2vmin;
+    left: 47%; background: #fffaf0; transform: skewX(30deg) rotate(45deg);
+    border-right: .85vmin solid #151217; border-bottom: .85vmin solid #151217;
+  }
+  #speech b, #speech span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+  #speech b { font-weight: 850; text-wrap: balance }
+  #speech span:not(:empty) { font-size: 3.8vmin; margin-top: 1vmin; color: #772222; font-weight: 650 }
+  #stage.speaking #speech { display: block; animation: appear .18s ease-out }
+  #stage.speaking #bob { width: 60vmin; height: 60vmin; margin-left: 17vmin; margin-bottom: 2vmin }
+  @keyframes appear { from { transform: translateY(2vmin) scale(.93) } }
+  @media (min-aspect-ratio: 3/2) {
+    #stage.speaking #bob { width: 78vmin; height: 78vmin; margin-left: 68vmin }
+    #speech { left: calc(50% - 72vmin); width: 73vmin; bottom: 46vmin; font-size: 5.3vmin }
+    #speech::after { left: auto; right: -3.5vmin; bottom: 29%; transform: rotate(-45deg) }
+    #speech b, #speech span { -webkit-line-clamp: 3 }
+  }
   #ink { display: none }
   .noir #ink { display: block; width: 100%; height: 100% }
   .noir #cat img { display: none }
@@ -45,15 +73,16 @@
     75%  { transform: scale(1.06) translate(-4px,-2px) rotate(-1.5deg); }
     100% { transform: scale(1.06) translate(0,0)       rotate(0); }
   }
-  @keyframes sad      { 0%,100% { transform: translateY(6px) rotate(0); } 50% { transform: translateY(10px) rotate(-2deg) scale(.99,.98); } }
+  @keyframes sad      { 0%,100% { transform: translateY(.7vmin) rotate(0); } 50% { transform: translateY(1.4vmin) rotate(-2deg) scale(.99,.98); } }
   @keyframes laugh    { 0%,100% { transform: translateY(0) rotate(-2.5deg); } 50% { transform: translateY(-4%) rotate(2.5deg) scale(1.02); } }
-  @keyframes surprise { 0% { transform: scale(1); } 35% { transform: translateY(-6%) scale(1.08,1.1); } 100% { transform: translateY(-2%) scale(1.03); } }
+  @keyframes surprise { 0% { transform: scale(1); } 35% { transform: translateY(-3%) scale(1.06,1.06); } 100% { transform: translateY(-2%) scale(1.03); } }
   @keyframes sing     { 0%,100% { transform: rotate(-4deg); } 50% { transform: rotate(4deg) scale(1.01); } }
   @keyframes eat      { 0%,100% { transform: translateY(0) scale(1,1); } 50% { transform: translateY(1.2%) scale(1.01,.985); } }
 </style>
 </head>
 <body>
 <div id="stage" class="a-idle">
+  <div id="speech"><b></b><span></span></div>
   <div id="bob">
     <div id="cat">
       <div id="ink" class="ink" data-f="idle"></div>
@@ -108,22 +137,55 @@
     curFrame = f;
   }
 
+  const queue = [], speech = document.getElementById("speech");
+  let reaction = null, currentService = null, timer;
+  const clean = (s, n) => {
+    const chars = Array.from(String(s || "").replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(/\s+/g, " ").trim());
+    return chars.length <= n ? chars.join("") : chars.slice(0, n - 1).join("") + "…";
+  };
+
+  function nextAlert() {
+    clearTimeout(timer);
+    const event = queue.shift();
+    currentService = event?.service;
+    stage.classList.toggle("speaking", !!event);
+    if (!event) {
+      reaction = null;
+      speech.firstElementChild.textContent = speech.lastElementChild.textContent = "";
+      render();
+      return;
+    }
+    const name = clean(event.name, 19) || "Аноним";
+    const lines = {
+      donation: `${clean(event.amount, 16)}! Спасибо, ${name}!`,
+      follow: `${name}, спасибо за фоллов!`,
+      sub: `${name}, спасибо за подписку!`,
+      resub: `${name}, спасибо за продление!`,
+      raid: `${name}, спасибо за рейд! +${event.viewers || 0}`
+    };
+    speech.firstElementChild.textContent = lines[event.kind];
+    speech.lastElementChild.textContent = event.kind === "donation" && cfg.donation_messages ? clean(event.message, 58) : "";
+    reaction = cfg.event_reactions?.[event.kind] || "idle";
+    render();
+    timer = setTimeout(nextAlert, Math.min(30, Math.max(2, cfg.eat_seconds || 7)) * 1000);
+  }
+
   function render() {
-    const { v, e } = st;
+    const e = reaction || st.e;
+    const v = reaction ? "quiet" : st.v;
     let f, a;
     if (e === "eat") { f = "eat"; a = "a-eat"; }
     else if (e === "laugh") { f = "laugh"; a = "a-laugh"; }
     else if (e === "sad") { f = v === "quiet" ? "sad" : "sad-talk"; a = "a-sad"; }
     else if (e === "surprise") { f = "surprise"; a = "a-surprise"; }
     else if (e === "sing") { f = "sing"; a = "a-sing"; }
-    else if (v === "shout") { f = "shout"; a = "a-shout"; }
-    else if (v === "talk") { f = "talk"; a = "a-talk"; }
-    else { f = blinking ? "blink" : "idle"; a = "a-idle"; }
+    else if (e === "shout" || v === "shout") { f = "shout"; a = "a-shout"; }
+    else if (e === "talk" || v === "talk") { f = "talk"; a = "a-talk"; }
+    else { f = !reaction && blinking ? "blink" : "idle"; a = "a-idle"; }
     setFrame(f);
     if (a !== curAnim) { stage.classList.replace(curAnim, a); curAnim = a; }
     const k = e === "none" || e === "sad" ? 1 : 0.4;
-    // У портрета грудь обрезана снизу. Нижний край остаётся за пределами кадра.
-    const lift = Math.round(st.l * cfg.bounce * k);
+    const lift = reaction ? 0 : Math.round(st.l * cfg.bounce * k);
     const t = cfg.noir ? `translateY(max(-3%, ${-lift}px))` : `translateY(${-lift}px)`;
     if (t !== curBob) { bob.style.transform = t; curBob = t; }
   }
@@ -144,8 +206,22 @@
     ws.onmessage = (m) => {
       const d = JSON.parse(m.data);
       if (d.t === "state") { st = d; render(); }
+      else if (d.t === "clearAlerts") {
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (!d.service || queue[i].service === d.service) queue.splice(i, 1);
+        }
+        if (!d.service || currentService === d.service) nextAlert();
+      }
+      else if (d.t === "alert") {
+        if (queue.length < 20) queue.push(d);
+        if (!reaction) nextAlert();
+      }
       else if (d.t === "cfg") {
         cfg = d.cfg;
+        if (!cfg.donation_messages) {
+          speech.lastElementChild.textContent = "";
+          for (const event of queue) delete event.message;
+        }
         skin(cfg.noir);
         stage.classList.toggle("no-breath", !cfg.breathing);
         render();
@@ -155,7 +231,8 @@
     ws.onclose = () => {
       if (cfg.noir == null) skin(true);
       st = { v: "quiet", l: 0, e: "none" };
-      render();
+      queue.length = 0;
+      nextAlert();
       setTimeout(connect, 2000);
     };
   }

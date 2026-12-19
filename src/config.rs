@@ -131,10 +131,9 @@ pub struct Config {
     pub words: BTreeMap<String, Vec<String>>,
     /// Чувствительность распознавания крика нейросетью (когда крик записан в обучении).
     pub shout_sens: u8,
-    /// Источник OBS с виджетом донатов ("" — выключено): его звук = кошка ест.
-    pub donation_source: String,
-    pub donation_db: f32,
     pub eat_seconds: f32,
+    pub event_reactions: BTreeMap<String, String>,
+    pub donation_messages: bool,
     /// Пароль obs-websocket; пусто — берётся из настроек OBS.
     pub obs_password: String,
     pub obs_port: u16,
@@ -179,9 +178,18 @@ impl Default for Config {
             emotions,
             words: crate::words::default_words(),
             shout_sens: 5,
-            donation_source: String::new(),
-            donation_db: -50.0,
             eat_seconds: 7.0,
+            event_reactions: [
+                ("donation", "eat"),
+                ("follow", "surprise"),
+                ("sub", "laugh"),
+                ("resub", "sing"),
+                ("raid", "shout"),
+            ]
+            .into_iter()
+            .map(|(event, reaction)| (event.into(), reaction.into()))
+            .collect(),
+            donation_messages: false,
             obs_password: String::new(),
             obs_port: 0,
             hotkeys: true,

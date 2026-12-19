@@ -74,8 +74,6 @@ pub enum Ctrl {
     Config(Box<Config>),
     /// Эмоция вручную (кнопка, горячая клавиша): имя, "eat" или "none".
     Manual(String),
-    /// Громкость источника донатов в OBS, дБ.
-    DonationDb(f32),
     Train(String),
     /// Удалить записи класса; `"<класс>#last"` — только последнюю.
     Untrain(String),
@@ -236,7 +234,6 @@ struct Worker {
     manual: Option<(String, Instant)>,
     auto: Option<(String, Instant)>,
     eat_until: Instant,
-    don_db: f32,
 
     training: Option<Training>,
 
@@ -300,7 +297,6 @@ impl Worker {
             manual: None,
             auto: None,
             eat_until: now,
-            don_db: -100.0,
             training: None,
             sent_state: None,
             sent_at: now,
@@ -411,6 +407,7 @@ impl Worker {
                     self.manual = None;
                     self.auto = None;
                     self.eat_until = now;
+                    self.hub.send(false, r#"{"t":"clearAlerts"}"#);
                 }
                 "eat" => self.eat_until = now + secs(self.cfg.eat_seconds),
                 _ => {
@@ -418,17 +415,6 @@ impl Worker {
                     self.manual = Some((e, now + secs(s)));
                 }
             },
-            Ctrl::DonationDb(db) => {
-                self.don_db = db;
-                if !self.cfg.donation_source.is_empty() && db > self.cfg.donation_db {
-                    // Начало алерта — ест минимум eat_seconds; пока звучит озвучка — продлеваем.
-                    self.eat_until = if self.eat_until > now {
-                        self.eat_until.max(now + secs(2.0))
-                    } else {
-                        now + secs(self.cfg.eat_seconds)
-                    };
-                }
-            }
             Ctrl::Train(class) => {
                 if voice::class_index(&class).is_none() {
                     return;
@@ -1019,7 +1005,6 @@ impl Worker {
                 "db": r(self.db),
                 "v": self.voice.name(),
                 "e": emo,
-                "don": r(self.don_db),
                 "sc": self.levels.iter().map(|(k, v)| (*k, r(*v))).collect::<BTreeMap<_, _>>(),
                 "heard": self.heard,
                 "guess": self.guess,

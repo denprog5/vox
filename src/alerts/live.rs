@@ -1,0 +1,588 @@
+use super::*;
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read};
+use std::net::{TcpStream, ToSocketAddrs};
+use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+type Result<T> = std::result::Result<T, &'static str>;
+const ACCESS: &str = "Нет доступа. Подключитесь заново.";
+const OFFLINE: &str = "Нет связи. Повторяю подключение…";
+const INVALID: &str = "Неожиданный ответ сервиса. Повторяю подключение…";
+const VALIDATE: &str = "https://id.twitch.tv/oauth2/validate";
+const TWITCH: &str = "wss://eventsub.wss.twitch.tv/ws";
+const DA: &str = "wss://centrifugo.donationalerts.com/connection/websocket";
+
+struct Session {
+    provider: Provider,
+    auth: Credentials,
+    hub: SharedHub,
+    active: Arc<Mutex<bool>>,
+    save: bool,
+    reply: Option<Sender<Value>>,
+    seen: VecDeque<String>,
+    http: ureq::Agent,
+}
+
+pub(super) fn run(
+    provider: Provider,
+    auth: Credentials,
+    hub: SharedHub,
+    active: Arc<Mutex<bool>>,
+    reply: Option<Sender<Value>>,
+) {
+    let mut s = Session {
+        provider,
+        auth,
+        hub,
+        active,
+        save: reply.is_some(),
+        reply,
+        seen: VecDeque::new(),
+        http: ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(12))
+            .build(),
+    };
+    let mut delay = 3;
+    while s.running() {
+        s.status("Подключаюсь…", false);
+        let start = Instant::now();
+        let result = match provider {
+            Provider::Da => s.donations(),
+            Provider::Twitch => s.twitch(),
+        };
+        if let Err(message) = result {
+            s.status(message, false);
+            if let Some(reply) = s.reply.take() {
+                let _ = reply.send(json!({"ok":false,"text":message}));
+            }
+            if message == ACCESS {
+                break;
+            }
+        }
+        if start.elapsed().as_secs() > 60 {
+            delay = 3;
+        }
+        for _ in 0..delay {
+            if !s.running() {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        delay = (delay * 2).min(60);
+    }
+}
+
+impl Session {
+    fn running(&self) -> bool {
+        *self.active.lock().unwrap()
+    }
+
+    fn status(&self, text: &str, ok: bool) {
+        let active = self.active.lock().unwrap();
+        if *active {
+            self.provider.status(&self.hub, text, true, ok);
+        }
+    }
+
+    fn connected(&mut self, text: &str, complete: bool) {
+        let active = self.active.lock().unwrap();
+        if !*active {
+            return;
+        }
+        let mut status = text.to_owned();
+        if self.save {
+            let saved = serde_json::to_vec(&self.auth)
+                .ok()
+                .and_then(|b| protect(&b, true))
+                .and_then(|b| counter::write_atomic(&self.provider.path(), &b).ok());
+            if saved.is_none() {
+                status.push_str(" · Не удалось сохранить вход");
+            } else {
+                self.save = false;
+            }
+        }
+        let ok = complete && !self.save;
+        self.provider.status(&self.hub, &status, true, ok);
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(json!({"ok":ok,"text":status}));
+        }
+    }
+
+    fn emit(&mut self, id: String, mut event: Value) {
+        let active = self.active.lock().unwrap();
+        if !*active || self.seen.contains(&id) {
+            return;
+        }
+        if self.seen.len() == 512 {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(id);
+        // Не sticky: после обновления страницы старые оповещения не проигрываются.
+        event["service"] = self.provider.key().into();
+        self.hub.alert(event);
+    }
+
+    fn request(&self, url: &str, body: Option<Value>) -> Result<Value> {
+        if !self.running() {
+            return Err(OFFLINE);
+        }
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let scheme = if url == VALIDATE { "OAuth" } else { "Bearer" };
+        let mut req = self
+            .http
+            .request(method, url)
+            .set("Authorization", &format!("{scheme} {}", self.auth.token))
+            .set("Accept", "application/json");
+        if self.provider == Provider::Twitch {
+            req = req.set("Client-Id", &self.auth.client);
+        }
+        let response = match body {
+            Some(data) => req
+                .set("Content-Type", "application/json")
+                .send_string(&data.to_string()),
+            None => req.call(),
+        }
+        .map_err(|e| match e {
+            ureq::Error::Status(401 | 403, _) => ACCESS,
+            ureq::Error::Status(400 | 422, _) => INVALID,
+            _ => OFFLINE,
+        })?;
+        if !(200..300).contains(&response.status()) {
+            return Err(INVALID);
+        }
+        serde_json::from_reader(response.into_reader().take(1 << 20)).map_err(|_| INVALID)
+    }
+
+    fn donations(&mut self) -> Result<()> {
+        let profile = self.request("https://www.donationalerts.com/api/v1/user/oauth", None)?;
+        let user = &profile["data"];
+        let channel = format!("$alerts:donation_{}", user["id"].as_u64().ok_or(INVALID)?);
+        let token = user["socket_connection_token"].as_str().ok_or(INVALID)?;
+        let mut ws = socket(DA)?;
+        ws.send(Message::text(
+            json!({"params":{"token":token},"id":1}).to_string(),
+        ))
+        .map_err(|_| OFFLINE)?;
+        let mut subscribed = false;
+        let mut ready = false;
+        let mut last_ping = Instant::now();
+        let mut last_received = Instant::now();
+        let handshake = Instant::now();
+        while self.running() {
+            if last_received.elapsed().as_secs() > 75
+                || (!ready && handshake.elapsed().as_secs() > 20)
+            {
+                return Err(OFFLINE);
+            }
+            if last_ping.elapsed().as_secs() >= 25 {
+                ws.send(Message::Ping(Default::default()))
+                    .map_err(|_| OFFLINE)?;
+                last_ping = Instant::now();
+            }
+            let Some(frame) = read(&mut ws)? else {
+                continue;
+            };
+            last_received = Instant::now();
+            for line in frame.lines() {
+                let v: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
+                if !v["error"].is_null() {
+                    return Err(INVALID);
+                }
+                let result = &v["result"];
+                match v["id"].as_u64() {
+                    Some(1) if !subscribed => {
+                        let client = result["client"].as_str().ok_or(INVALID)?;
+                        let signed = self.request(
+                            "https://www.donationalerts.com/api/v1/centrifuge/subscribe",
+                            Some(json!({"client":client,"channels":[channel]})),
+                        )?;
+                        let grant = &signed["channels"][0];
+                        if grant["channel"] != channel {
+                            return Err(ACCESS);
+                        }
+                        let token = grant["token"].as_str().ok_or(ACCESS)?;
+                        let subscribe =
+                            json!({"params":{"channel":channel,"token":token},"method":1,"id":2});
+                        ws.send(Message::text(subscribe.to_string()))
+                            .map_err(|_| OFFLINE)?;
+                        subscribed = true;
+                    }
+                    _ if subscribed && !ready && subscription_confirmed(&v, &channel) => {
+                        ready = true;
+                        self.connected("Донаты подключены", true);
+                    }
+                    _ if ready && result["channel"] == channel => {
+                        if result["type"] == 3 {
+                            return Err(OFFLINE);
+                        }
+                        if let Some((id, event)) = publication(result) {
+                            self.emit(id, event);
+                        }
+                    }
+                    _ if v == json!({}) => ws.send(Message::text("{}")).map_err(|_| OFFLINE)?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<String> {
+        let valid = self.request(VALIDATE, None)?;
+        if valid["client_id"] != self.auth.client {
+            return Err(ACCESS);
+        }
+        valid["user_id"].as_str().map(str::to_owned).ok_or(ACCESS)
+    }
+
+    fn twitch(&mut self) -> Result<()> {
+        let uid = self.validate()?;
+        let mut checked = Instant::now();
+        let (mut ws, id, mut timeout) = self.welcome(TWITCH)?;
+        let mut missing = vec![];
+        for (kind, version, condition, label) in [
+            (
+                "channel.follow",
+                "2",
+                json!({"broadcaster_user_id":uid,"moderator_user_id":uid}),
+                "фолловеры",
+            ),
+            (
+                "channel.subscribe",
+                "1",
+                json!({"broadcaster_user_id":uid}),
+                "подписки",
+            ),
+            (
+                "channel.subscription.message",
+                "1",
+                json!({"broadcaster_user_id":uid}),
+                "продления",
+            ),
+            (
+                "channel.raid",
+                "1",
+                json!({"to_broadcaster_user_id":uid}),
+                "рейды",
+            ),
+        ] {
+            let body = json!({"type":kind,"version":version,"condition":condition,
+                "transport":{"method":"websocket","session_id":id}});
+            match self.request(
+                "https://api.twitch.tv/helix/eventsub/subscriptions",
+                Some(body),
+            ) {
+                Ok(_) => {}
+                Err(ACCESS | INVALID) => missing.push(label),
+                Err(e) => return Err(e),
+            }
+        }
+        if missing.len() == 4 {
+            return Err(ACCESS);
+        }
+        if missing.is_empty() {
+            self.connected("Twitch подключён", true);
+        } else {
+            self.connected(
+                &format!(
+                    "Twitch подключён частично. Недоступны — {}",
+                    missing.join(", ")
+                ),
+                false,
+            );
+        }
+        let mut last = Instant::now();
+        while self.running() {
+            if checked.elapsed().as_secs() >= 3500 {
+                if self.validate()? != uid {
+                    return Err(ACCESS);
+                }
+                checked = Instant::now();
+            }
+            if last.elapsed() > timeout {
+                return Err(OFFLINE);
+            }
+            let Some(frame) = read(&mut ws)? else {
+                continue;
+            };
+            if frame.is_empty() {
+                continue;
+            }
+            last = Instant::now();
+            let v: Value = serde_json::from_str(&frame).map_err(|_| INVALID)?;
+            match v["metadata"]["message_type"].as_str() {
+                Some("notification") => {
+                    if let Some((id, event)) = twitch_event(&v) {
+                        self.emit(id, event);
+                    }
+                }
+                Some("session_reconnect") => {
+                    let url = v["payload"]["session"]["reconnect_url"]
+                        .as_str()
+                        .ok_or(INVALID)?;
+                    // Twitch переносит подписки после приветствия новой сессии.
+                    (ws, _, timeout) = self.welcome(url)?;
+                    last = Instant::now();
+                }
+                Some("revocation") => return Err(ACCESS),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn welcome(&self, url: &str) -> Result<(Socket, String, Duration)> {
+        let mut ws = socket(url)?;
+        let started = Instant::now();
+        while self.running() && started.elapsed().as_secs() < 15 {
+            let Some(msg) = read(&mut ws)? else { continue };
+            let v: Value = serde_json::from_str(&msg).map_err(|_| INVALID)?;
+            if v["metadata"]["message_type"] != "session_welcome" {
+                return Err(INVALID);
+            }
+            let session = &v["payload"]["session"];
+            let id = session["id"].as_str().ok_or(INVALID)?;
+            let seconds = session["keepalive_timeout_seconds"]
+                .as_u64()
+                .unwrap_or(10)
+                .min(600);
+            return Ok((ws, id.to_owned(), Duration::from_secs(seconds + 3)));
+        }
+        Err(OFFLINE)
+    }
+}
+
+fn socket(url: &str) -> Result<Socket> {
+    let uri = url.parse::<tungstenite::http::Uri>().map_err(|_| INVALID)?;
+    let host = uri.authority().ok_or(INVALID)?.as_str();
+    if uri.scheme_str() != Some("wss")
+        || !matches!(
+            host,
+            "centrifugo.donationalerts.com" | "eventsub.wss.twitch.tv"
+        )
+    {
+        return Err(INVALID);
+    }
+    let tcp = (host, 443)
+        .to_socket_addrs()
+        .map_err(|_| OFFLINE)?
+        .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(6)).ok())
+        .ok_or(OFFLINE)?;
+    let timeout = Some(Duration::from_secs(10));
+    tcp.set_read_timeout(timeout).map_err(|_| OFFLINE)?;
+    tcp.set_write_timeout(timeout).map_err(|_| OFFLINE)?;
+    let control = tcp.try_clone().map_err(|_| OFFLINE)?;
+    let (ws, _) = tungstenite::client_tls(url, tcp).map_err(|_| OFFLINE)?;
+    control
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .map_err(|_| OFFLINE)?;
+    Ok(ws)
+}
+
+fn read(ws: &mut Socket) -> Result<Option<String>> {
+    match ws.read() {
+        Ok(Message::Text(t)) => Ok(Some(t.to_string())),
+        Ok(Message::Pong(_)) => Ok(Some(String::new())),
+        Ok(Message::Close(_)) => Err(OFFLINE),
+        Ok(_) => Ok(None),
+        Err(tungstenite::Error::Io(e))
+            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(OFFLINE),
+    }
+}
+
+// Centrifugo подтверждает запрос по id. В документации DA также показано
+// уведомление о входе в канал (type=1) без id запроса.
+fn subscription_confirmed(v: &Value, channel: &str) -> bool {
+    let result = &v["result"];
+    if !v["error"].is_null() || !result.is_object() {
+        return false;
+    }
+    (v["id"] == 2 && result.get("channel").is_none_or(|name| name == channel))
+        || (result["type"] == 1 && result["channel"] == channel)
+}
+
+fn publication(result: &Value) -> Option<(String, Value)> {
+    let data = result.pointer("/data/data")?;
+    donation(data.get("data").unwrap_or(data))
+}
+
+fn donation(d: &Value) -> Option<(String, Value)> {
+    if d.get("name").is_some_and(|name| name != "donation") {
+        return None;
+    }
+    let id = match &d["id"] {
+        Value::Number(n) => n.as_u64()?.to_string(),
+        Value::String(s) if !s.is_empty() => s.clone(),
+        _ => return None,
+    };
+    let amount = match &d["amount"] {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    let currency = d["currency"].as_str()?;
+    let message = if d["message_type"] == "text" {
+        d["message"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
+    Some((
+        id,
+        json!({"t":"alert","kind":"donation","name":d["username"].as_str().unwrap_or(""),
+        "amount":format!("{amount} {currency}"),"message":message.chars().take(180).collect::<String>()}),
+    ))
+}
+
+fn twitch_event(v: &Value) -> Option<(String, Value)> {
+    let id = v["metadata"]["message_id"].as_str()?.to_owned();
+    let e = &v["payload"]["event"];
+    let (kind, name) = match v["metadata"]["subscription_type"].as_str()? {
+        "channel.follow" => ("follow", &e["user_name"]),
+        "channel.subscribe" => ("sub", &e["user_name"]),
+        "channel.subscription.message" => ("resub", &e["user_name"]),
+        "channel.raid" => ("raid", &e["from_broadcaster_user_name"]),
+        _ => return None,
+    };
+    Some((
+        id,
+        json!({"t":"alert","kind":kind,"name":name.as_str()?,"viewers":e["viewers"].as_u64()}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Проверка TLS и WebSocket обоих сервисов без токенов"]
+    fn public_alert_sockets() {
+        for url in [TWITCH, DA] {
+            let mut ws = socket(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            if url == TWITCH {
+                let started = Instant::now();
+                loop {
+                    if let Some(frame) = read(&mut ws).unwrap() {
+                        let message: Value = serde_json::from_str(&frame).unwrap();
+                        assert_eq!(message["metadata"]["message_type"], "session_welcome");
+                        break;
+                    }
+                    assert!(started.elapsed().as_secs() < 10, "Нет приветствия Twitch");
+                }
+            }
+            println!("{url}: OK");
+            let _ = ws.close(None);
+        }
+    }
+
+    #[test]
+    fn donation_channel_confirmation_and_payload() {
+        let channel = "$alerts:donation_3";
+        let join = json!({"result":{"type":1,"channel":channel,"data":{"info":{"user":"3"}}}});
+        assert!(subscription_confirmed(&join, channel));
+        assert!(!subscription_confirmed(&join, "$alerts:donation_4"));
+        assert!(subscription_confirmed(
+            &json!({"id":2,"result":{}}),
+            channel
+        ));
+        assert!(!subscription_confirmed(
+            &json!({"id":2,"error":{"code":103}}),
+            channel
+        ));
+        assert!(publication(&join["result"]).is_none());
+        let d = json!({"id":"100","name":"donation","amount":"25.50","currency":"RUB"});
+        for payload in [d.clone(), json!({"data":d})] {
+            let frame = json!({"channel":channel,"data":{"data":payload}});
+            let (id, alert) = publication(&frame).unwrap();
+            assert_eq!(id, "100");
+            assert_eq!(alert["amount"], "25.50 RUB");
+        }
+    }
+
+    #[test]
+    fn donation_text_only() {
+        let mut d = json!({"id":30530030,"name":"donation","username":"Лис","amount":500,"currency":"RUB","message_type":"text","message":"Рыбка"});
+        let (id, alert) = donation(&d).unwrap();
+        assert_eq!(id, "30530030");
+        assert_eq!(alert["message"], "Рыбка");
+        assert_eq!(alert["amount"], "500 RUB");
+        d["message_type"] = "audio".into();
+        assert_eq!(donation(&d).unwrap().1["message"], "");
+        d["name"] = "other".into();
+        assert!(donation(&d).is_none());
+    }
+
+    #[test]
+    fn twitch_notification_types() {
+        for (subscription, kind) in [
+            ("channel.follow", "follow"),
+            ("channel.subscribe", "sub"),
+            ("channel.subscription.message", "resub"),
+            ("channel.raid", "raid"),
+        ] {
+            let notification = json!({"metadata":{"message_id":"abc","subscription_type":subscription},
+                "payload":{"event":{"user_name":"Кот","from_broadcaster_user_name":"Рыба","viewers":25}}});
+            let (id, alert) = twitch_event(&notification).unwrap();
+            assert_eq!(id, "abc");
+            assert_eq!(alert["kind"], kind);
+            assert_eq!(alert["name"], if kind == "raid" { "Рыба" } else { "Кот" });
+        }
+        assert!(twitch_event(&json!({})).is_none());
+    }
+
+    #[test]
+    fn partial_connection_returns_warning_to_its_own_tab() {
+        let hub = SharedHub::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Session {
+            provider: Provider::Twitch,
+            hub: hub.clone(),
+            auth: Credentials {
+                client: String::new(),
+                token: String::new(),
+            },
+            active: Arc::new(Mutex::new(true)),
+            save: false,
+            reply: Some(tx),
+            seen: VecDeque::new(),
+            http: ureq::AgentBuilder::new().build(),
+        };
+        s.connected("Недоступны подписки", false);
+        assert_eq!(rx.recv().unwrap()["ok"], false);
+        assert_eq!(hub.last("twitch").unwrap()["ok"], false);
+        s.connected("Twitch подключён", true);
+        assert_eq!(hub.last("twitch").unwrap()["ok"], true);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn no_duplicate_late_or_replayed_events() {
+        let hub = SharedHub::default();
+        let (_, rx) = hub.add(crate::hub::Kind::Avatar);
+        let mut s = Session {
+            provider: Provider::Da,
+            hub: hub.clone(),
+            auth: Credentials {
+                client: String::new(),
+                token: String::new(),
+            },
+            active: Arc::new(Mutex::new(true)),
+            save: false,
+            reply: None,
+            seen: VecDeque::new(),
+            http: ureq::AgentBuilder::new().build(),
+        };
+        for _ in 0..2 {
+            s.emit("1".into(), json!({"t":"alert"}));
+        }
+        *s.active.lock().unwrap() = false;
+        s.emit("2".into(), json!({"t":"alert"}));
+        assert_eq!(rx.try_iter().count(), 1);
+        assert!(hub.add(crate::hub::Kind::Avatar).1.try_recv().is_err());
+    }
+}

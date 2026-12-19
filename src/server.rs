@@ -33,11 +33,13 @@ macro_rules! asset {
 
 static ASSETS: &[Asset] = &[
     asset!("/", "text/html; charset=utf-8", "avatar.html"),
+    asset!("/oauth/da", "text/html; charset=utf-8", "oauth.html"),
+    asset!("/oauth/twitch", "text/html; charset=utf-8", "oauth.html"),
     asset!("/settings", "text/html; charset=utf-8", "settings.html"),
     asset!("/settings.css", "text/css; charset=utf-8", "settings.css"),
     asset!("/settings.js", "text/javascript; charset=utf-8", "settings.js"),
     asset!("/noir.css", "text/css; charset=utf-8", "noir.css"),
-    asset!("/img/noir-cat.webp", "image/webp", "img/noir-cat.webp"),
+    asset!("/img/noir-seated.webp", "image/webp", "img/noir-seated.webp"),
     asset!("/img/noir-expressions.webp", "image/webp", "img/noir-expressions.webp"),
     asset!("/logo.png", "image/png", "logo.png"),
     asset!("/img/idle.webp", "image/webp", "img/idle.webp"),
@@ -132,12 +134,14 @@ fn handle(stream: TcpStream, hub: SharedHub, port: u16) {
             return;
         }
         if let Some(key) = ws_key {
-            let kind = if query.contains("settings") {
-                Kind::Settings
-            } else {
-                Kind::Avatar
-            };
-            websocket(out, reader, &key, kind, hub);
+            if upgrade(&mut out, &key).is_err() {
+                return;
+            }
+            match query {
+                "oauth" => oauth(out, reader, hub),
+                "settings" => websocket(out, reader, Kind::Settings, hub),
+                _ => websocket(out, reader, Kind::Avatar, hub),
+            }
         }
         return;
     }
@@ -159,7 +163,7 @@ fn respond(out: &mut TcpStream, status: &str, mime: &str, body: &[u8]) -> std::i
     };
     write!(
         out,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: SAMEORIGIN\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     out.write_all(body)?;
@@ -176,20 +180,35 @@ fn accept_key(key: &str) -> String {
     B64.encode(h.finalize())
 }
 
-fn websocket(
-    mut out: TcpStream,
-    mut reader: BufReader<TcpStream>,
-    key: &str,
-    kind: Kind,
-    hub: SharedHub,
-) {
+fn upgrade(out: &mut TcpStream, key: &str) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         accept_key(key)
     );
-    if out.write_all(head.as_bytes()).is_err() {
-        return;
+    out.write_all(head.as_bytes())
+}
+
+// У вкладки входа собственный ответ. Она не читает настройки и не может
+// принять состояние старой сессии за подтверждение нового входа.
+fn oauth(mut out: TcpStream, mut reader: BufReader<TcpStream>, hub: SharedHub) {
+    use std::time::Duration;
+    let _ = out.set_read_timeout(Some(Duration::from_secs(10)));
+    let Some((1, payload)) = read_frame(&mut reader) else { return };
+    let Ok(v) = serde_json::from_slice(&payload) else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    hub.push_cmd(Cmd::OAuth(v, tx));
+    if let Ok(result) = rx.recv_timeout(Duration::from_secs(35)) {
+        let _ = write_frame(&mut out, 1, result.to_string().as_bytes());
     }
+    let _ = write_frame(&mut out, 8, &[]);
+}
+
+fn websocket(
+    mut out: TcpStream,
+    mut reader: BufReader<TcpStream>,
+    kind: Kind,
+    hub: SharedHub,
+) {
     let (id, rx) = hub.add(kind);
     // Писатель — отдельный поток: спит на канале и пишет, когда приложению есть что сказать.
     let writer = match out.try_clone() {
@@ -228,6 +247,7 @@ fn websocket(
 fn dispatch(hub: &SharedHub, v: Value) {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     match v["c"].as_str() {
+        Some("integration") => hub.push_cmd(Cmd::Integration(v)),
         Some("set") => hub.push_cmd(Cmd::Set(v["v"].clone())),
         Some("emo") => hub.push_cmd(Cmd::Emotion(s("e"))),
         Some("train") => hub.push_cmd(Cmd::Train(s("e"))),

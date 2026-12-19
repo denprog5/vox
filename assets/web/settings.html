@@ -25,7 +25,7 @@
     <a href="#s-train"><i data-icon="wave"></i>Обучение</a>
     <a href="#s-obs"><i data-icon="screen"></i>Аватар и OBS</a>
     <hr>
-    <a href="#s-don"><i data-icon="gift"></i>Донаты</a>
+    <a href="#s-don"><i data-icon="gift"></i>События</a>
     <a href="#s-swears"><i data-icon="hash"></i>Счётчик мата</a>
     <hr>
     <a href="#s-more"><i data-icon="settings"></i>Система</a>
@@ -99,12 +99,12 @@
       <div class="panel">
         <h2>Выбери аватар</h2>
         <div class="skins">
-          <button type="button" data-skin="noir" aria-pressed="false"><img src="/img/noir-cat.webp" alt="">Нуар</button>
+          <button type="button" data-skin="noir" aria-pressed="false"><img src="/img/noir-seated.webp" alt="">Нуар</button>
           <button type="button" data-skin="classic" aria-pressed="false"><img src="/img/idle.webp" alt="">Классика</button>
         </div>
       </div>
       <div class="panel">
-        <h2>Подключение к OBS</h2>
+        <div class="line split"><h2>Подключение к OBS</h2><span id="obsState">OBS…</span></div>
         <p>Источники → + → Браузер</p>
         <div class="line"><input id="url" type="text" readonly aria-label="Ссылка на аватар"><button id="copyUrl" class="primary">Копировать</button></div>
         <p>Вставь ссылку в URL. Размер 600 × 600, «Локальный файл» выключен.</p>
@@ -117,19 +117,27 @@
     </section>
 
     <section id="s-don" hidden>
-      <div class="heading"><h1>Донаты</h1></div>
-      <div class="panel">
-        <div class="line split"><h2>Аватар ест при донате</h2><span id="obsState">OBS…</span></div>
-        <label for="donation_source">Источник алертов</label>
-        <select id="donation_source" class="wide"></select>
-        <div class="line split"><span>Звук алерта</span><strong id="donDb">—</strong></div>
-        <div class="meter" id="donMeter"><i></i><b class="t"></b></div>
-        <label class="slider">Порог звука<input type="range" id="donation_db" min="-75" max="-5"><span class="val" id="donation_dbV"></span></label>
-        <label class="slider">Минимум времени<input type="range" id="eat_seconds" min="2" max="30" step="1"><span class="val" id="eat_secondsV"></span></label>
+      <div class="heading"><h1>События стрима</h1></div>
+      <div class="panel service" data-service="da">
+        <div class="line split"><h2>DonationAlerts</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
+        <p>Донаты</p>
+        <p class="serviceStatus" role="status">Проверяю подключение…</p>
+        <button type="button" class="primary login wide" disabled>Войти через DonationAlerts</button>
       </div>
-      <details class="panel"><summary><i data-icon="info"></i>Как включить звук алертов</summary>
-        <p>В свойствах DonationAlerts включи «Управлять аудио через OBS». Чтобы слышать алерт, в расширенных свойствах микшера выбери «Мониторинг и вывод».</p>
-      </details>
+      <div class="panel service" data-service="twitch">
+        <div class="line split"><h2>Twitch</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
+        <p>Фолловеры, подписки, продления и рейды</p>
+        <p class="serviceStatus" role="status">Проверяю подключение…</p>
+        <button type="button" class="primary login wide" disabled>Войти через Twitch</button>
+      </div>
+      <div class="panel">
+        <h2>Реакции кота</h2>
+        <p>Проверка покажет реплику и эмоцию в предпросмотре и в OBS.</p>
+        <div id="eventTests"></div>
+        <label class="slider">Длительность<input type="range" id="eat_seconds" min="2" max="30" step="1"><span class="val" id="eat_secondsV"></span></label>
+        <label class="setting">Показывать текст доната на стриме<input type="checkbox" id="donation_messages"></label>
+        <p>По умолчанию кот благодарит за донат и называет сумму. Текст зрителя выводится без модерации, если включить его показ.</p>
+      </div>
     </section>
 
     <section id="s-swears" hidden>
