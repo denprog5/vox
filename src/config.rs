@@ -133,6 +133,8 @@ pub struct Config {
     pub shout_sens: u8,
     pub eat_seconds: f32,
     pub event_reactions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub event_reactions_version: u8,
     pub donation_messages: bool,
     /// Пароль obs-websocket; пусто — берётся из настроек OBS.
     pub obs_password: String,
@@ -180,15 +182,16 @@ impl Default for Config {
             shout_sens: 5,
             eat_seconds: 7.0,
             event_reactions: [
-                ("donation", "eat"),
-                ("follow", "surprise"),
-                ("sub", "laugh"),
-                ("resub", "sing"),
+                ("donation", "money"),
+                ("follow", "heart"),
+                ("sub", "heart"),
+                ("resub", "heart"),
                 ("raid", "shout"),
             ]
             .into_iter()
             .map(|(event, reaction)| (event.into(), reaction.into()))
             .collect(),
+            event_reactions_version: 1,
             donation_messages: false,
             obs_password: String::new(),
             obs_port: 0,
@@ -202,6 +205,29 @@ impl Default for Config {
 }
 
 impl Config {
+    // У старых настроек нет версии. Переносим только прежние стандартные
+    // значения, чтобы после обновления можно было снова выбрать любую эмоцию.
+    fn upgrade_reactions(&mut self, defaults: &Config) {
+        if self.event_reactions_version == 0 {
+            for (event, old) in [
+                ("donation", "eat"),
+                ("follow", "surprise"),
+                ("sub", "laugh"),
+                ("resub", "sing"),
+            ] {
+                if self.event_reactions.get(event).is_some_and(|v| v == old) {
+                    self.event_reactions.remove(event);
+                }
+            }
+            self.event_reactions_version = defaults.event_reactions_version;
+        }
+        for (event, reaction) in &defaults.event_reactions {
+            self.event_reactions
+                .entry(event.clone())
+                .or_insert_with(|| reaction.clone());
+        }
+    }
+
     pub fn path() -> PathBuf {
         app_dir().join("config.json")
     }
@@ -244,6 +270,7 @@ impl Config {
                 c.swears_new = !text.contains("\"swears\"");
                 // новые эмоции, которых не было в старом файле
                 let d = Config::default();
+                c.upgrade_reactions(&d);
                 for (k, v) in d.emotions {
                     c.emotions.entry(k).or_insert(v);
                 }
@@ -335,6 +362,28 @@ pub fn safe_output_file(p: &std::path::Path) -> bool {
         && !s[2..].contains(':')
         && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
         && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+}
+
+#[cfg(test)]
+#[test]
+fn event_reactions_upgrade_once_and_preserve_custom_choices() {
+    let defaults = Config::default();
+    let mut cfg: Config = serde_json::from_str(
+        r#"{"event_reactions":{
+            "donation":"eat","follow":"surprise","sub":"sad","raid":"laugh"
+        }}"#,
+    )
+    .unwrap();
+    cfg.upgrade_reactions(&defaults);
+    assert_eq!(cfg.event_reactions["donation"], "money");
+    assert_eq!(cfg.event_reactions["follow"], "heart");
+    assert_eq!(cfg.event_reactions["sub"], "sad");
+    assert_eq!(cfg.event_reactions["resub"], "heart");
+    assert_eq!(cfg.event_reactions["raid"], "laugh");
+    cfg.event_reactions.insert("donation".into(), "eat".into());
+    let mut saved: Config = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+    saved.upgrade_reactions(&defaults);
+    assert_eq!(saved.event_reactions["donation"], "eat");
 }
 
 #[cfg(test)]

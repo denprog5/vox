@@ -158,6 +158,15 @@
   // ---------- fill from config
   function showSkin() {
     document.body.classList.toggle("noir", cfg.noir);
+    for (const select of all("[data-event]")) {
+      select.querySelector('[value="heart"]').hidden = !cfg.noir;
+      select.querySelector('[value="money"]').hidden = !cfg.noir;
+      const kind = select.dataset.event;
+      let action = cfg.event_reactions[kind];
+      if (!cfg.noir && action === "money") action = "eat";
+      if (!cfg.noir && action === "heart") action = kind === "follow" ? "surprise" : kind === "resub" ? "sing" : "laugh";
+      select.value = action;
+    }
     for (const b of all("[data-skin]")) {
       b.setAttribute("aria-pressed", (b.dataset.skin === "noir") === cfg.noir);
     }
@@ -173,7 +182,6 @@
     for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce"]) $("#" + id).value = cfg[id];
     for (const id of ["listening", "hotkeys", "breathing", "blink", "donation_messages", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
     $("#shout_sens").value = cfg.shout_sens;
-    all("[data-event]").forEach(el => el.value = cfg.event_reactions[el.dataset.event]);
     for (const k in EMO) {
       document.querySelector(`[data-on=${k}]`).checked = cfg.emotions[k].on;
       const s = document.querySelector(`[data-sens=${k}]`); if (s) s.value = cfg.emotions[k].sens;
@@ -262,7 +270,7 @@
   }
 
   const events = {donation:"Донат", follow:"Фоллов", sub:"Подписка", resub:"Продление", raid:"Рейд"};
-  const reactions = {...EMO, eat:"Еда", talk:"Речь", shout:"Крик", idle:"Покой"};
+  const reactions = {heart:"Сердечко", money:"Считает деньги", ...EMO, eat:"Еда", talk:"Речь", shout:"Крик", idle:"Покой"};
   $("#eventTests").innerHTML = Object.entries(events).map(([kind, label]) =>
     `<div class="line"><label for="event-${kind}">${label}</label>
       <select id="event-${kind}" data-event="${kind}">${Object.entries(reactions).map(([key, title]) =>

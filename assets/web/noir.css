@@ -1,4 +1,4 @@
-/* Основа остаётся неподвижной. На ней меняется только участок морды.
+/* Основа остаётся неподвижной. Выражения меняют только участок морды.
    Атлас 3 × 4 в порядке строк. Используется в OBS и на странице настроек. */
 .noir .ink {
   position: relative;
@@ -47,6 +47,38 @@
   50% { background-position: 50% 100% }
 }
 
+
+/* Две верхние строки атласа 2 × 4 — сердечко, две нижние — купюры.
+   Во время жеста на основе остаётся исходная сердитая морда. */
+.noir :is(.a-heart, .a-money) .ink::before {
+  content: "";
+  position: absolute;
+  left: 22%;
+  top: 41.5%;
+  width: 55%;
+  height: 27.5%;
+  background: url("/img/noir-paws.webp") 0 0 / 200% 400% no-repeat;
+  mask-image: radial-gradient(ellipse 51% 76% at 50% 62%, black 79%, transparent 98%),
+              linear-gradient(transparent, black 13% 84%, transparent);
+  mask-composite: intersect;
+  animation: noir-heart 1.6s steps(1) infinite;
+}
+.noir .a-money .ink::before {
+  animation: noir-money .76s steps(1) infinite;
+}
+@keyframes noir-heart {
+  0%, 100% { background-position: 0 0 }
+  10% { background-position: 100% 0 }
+  22%, 58% { background-position: 0 33.3333% }
+  46%, 82% { background-position: 100% 33.3333% }
+  93% { background-position: 100% 0 }
+}
+@keyframes noir-money {
+  0%, 100% { background-position: 0 66.6667% }
+  24% { background-position: 100% 66.6667% }
+  44% { background-position: 0 100% }
+  74% { background-position: 100% 100% }
+}
 
 /* Статичная фактура, без анимированных фильтров. Сетка оставляет коту квадрат
    под репликой независимо от пропорций источника OBS. */

@@ -62,7 +62,7 @@ const SHOW_TITLES: [(&str, &str); 6] = [
     ("sad", "Грусть"),
     ("surprise", "Удивление"),
     ("sing", "Пение"),
-    ("eat", "Еда (как на донат)"),
+    ("eat", "Еда"),
     ("none", "Сбросить"),
 ];
 const RESET_TITLES: [(ResetMode, &str); 3] = [

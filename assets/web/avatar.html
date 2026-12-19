@@ -109,13 +109,15 @@
   // Вся логика — в приложении Vox. Страница только рисует состояние, которое оно присылает.
   const stage = document.getElementById("stage"), bob = document.getElementById("bob");
   const ink = document.getElementById("ink"), imgs = {};
-  const expressions = new Image();
+  const expressions = new Image(), paws = new Image();
   function skin(noir) {
     document.body.classList.toggle("noir", noir);
     // Подготовить мимику до первого слова. Серый кот не загружает атлас.
     if (noir && !expressions.src) {
       expressions.src = "/img/noir-expressions.webp";
       expressions.decode().catch(() => {});
+      paws.src = "/img/noir-paws.webp";
+      paws.decode().catch(() => {});
     }
     if (!noir && !imgs.idle) {
       document.getElementById("cat").append(document.getElementById("classic").content);
@@ -140,7 +142,7 @@
   }
 
   const queue = [], speech = document.getElementById("speech");
-  let reaction = null, currentService = null, timer;
+  let reaction = null, currentService = null, currentKind, timer;
   const clean = (s, n) => {
     const chars = Array.from(String(s || "").replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(/\s+/g, " ").trim());
     return chars.length <= n ? chars.join("") : chars.slice(0, n - 1).join("") + "…";
@@ -185,6 +187,7 @@
     clearTimeout(textTimer);
     const event = queue.shift();
     currentService = event?.service;
+    currentKind = event?.kind;
     stage.classList.toggle("speaking", !!event);
     if (!event) {
       reaction = null;
@@ -218,10 +221,13 @@
   }
 
   function render() {
-    const e = reaction || st.e;
+    let e = reaction || st.e;
+    if (!cfg.noir && e === "money") e = "eat";
+    if (!cfg.noir && e === "heart") e = currentKind === "follow" ? "surprise" : currentKind === "resub" ? "sing" : "laugh";
     const v = reaction ? "quiet" : st.v;
     let f, a;
-    if (e === "eat") { f = "eat"; a = "a-eat"; }
+    if (e === "heart" || e === "money") { f = "idle"; a = "a-" + e; }
+    else if (e === "eat") { f = "eat"; a = "a-eat"; }
     else if (e === "laugh") { f = "laugh"; a = "a-laugh"; }
     else if (e === "sad") { f = v === "quiet" ? "sad" : "sad-talk"; a = "a-sad"; }
     else if (e === "surprise") { f = "surprise"; a = "a-surprise"; }
