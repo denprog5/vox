@@ -11,6 +11,8 @@
     gift: "M3 8h18v4H3ZM5 12v9h14v-9m-7 9V8C0 8 8-4 12 8c4-12 12 0 0 0Z",
     hash: "M10 3 6 21M18 3l-4 18M4 9h17M3 15h17",
     settings: "M10 2h4l.7 2.8 2.1 1.1 2.7-.7 2.1 3.6-2 2V13l2 2.2-2.1 3.6-2.7-.8-2.1 1.2L14 22h-4l-.7-2.8L7.2 18l-2.7.8-2.1-3.6 2-2.2v-2.2l-2-2 2.1-3.6 2.7.7 2.1-1.1ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0Z",
+    search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
+    back: "M15 5l-7 7 7 7", next: "M9 5l7 7-7 7",
     refresh: "M20 5v6h-6m6 0a8 8 0 1 0-1.5 6",
     star: "M12 1Q13 11 23 12 13 13 12 23 11 13 1 12 11 11 12 1Z",
     spark: "M10 3q1 9 9 10-8 1-9 9-1-8-8-9 7-1 8-10ZM19 2v6m-3-3h6",
@@ -279,26 +281,126 @@
     send({c:"integration", ...request});
   }
   $("#checkDonation").onclick = () => showAlert({action:"test",service:"da",kind:"donation"});
-  $("#reloadDonations").onclick = () => {
-    $("#historyState").textContent = "Обновляю список…";
-    send({c:"integration",service:"da",action:"refresh"});
+  const search = $("#findDonation"), list = $("#donationList"), pageSelect = $("#donationPage");
+  const expanded = new Set(), pageSize = 5;
+  let historyRows = [], pageIndex = 0, textOnly = false, historyTimer;
+  const replayHint = "«Повторить» снова покажет донат в эфире без списания денег.";
+  function requestHistory(action) {
+    $("#historyState").textContent = action === "older" ? "Загружаю старые донаты…" : "Обновляю список…";
+    $("#reloadDonations").disabled = $("#olderDonations").disabled = true;
+    clearTimeout(historyTimer);
+    historyTimer = setTimeout(() => {
+      $("#reloadDonations").disabled = $("#olderDonations").disabled = false;
+      $("#historyState").textContent = "Жду ответа DonationAlerts. Можно повторить запрос.";
+    }, 16000);
+    send({c:"integration",service:"da",action});
+  }
+  $("#reloadDonations").onclick = () => requestHistory("refresh");
+  $("#olderDonations").onclick = () => requestHistory("older");
+  $("#donation_messages").addEventListener("change", flush);
+
+  function donationRow(item) {
+    const row = document.createElement("article");
+    row.dataset.id = item.id;
+    row.innerHTML = `<div><div class="line donor"><b></b><strong></strong></div><small></small></div>
+      <button class="replay">${icon("undo")}<span>Повторить</span></button>`;
+    const name = item.name || "Аноним";
+    row.querySelector("b").textContent = name;
+    row.querySelector("strong").textContent = item.amount;
+    const date = (item.date || "").replace(/^(\d{4})-(\d{2})-(\d{2})[ T](\d\d:\d\d).*$/, "$3.$2.$1 · $4");
+    row.querySelector("small").textContent = [date, "№ " + item.id, !item.message && "Без текста"].filter(Boolean).join(" · ");
+    const replay = row.querySelector(".replay");
+    replay.setAttribute("aria-label", "Повторить в эфире · " + name + " · " + item.amount);
+    replay.onclick = () => {
+      showAlert({action:"replay",service:"da",id:item.id});
+      $("#replayNote").textContent = $("#eventNote").textContent;
+    };
+    if (item.message) {
+      const body = document.createElement("div");
+      body.className = "donationText";
+      row.append(body);
+      const chars = Array.from(item.message);
+      const short = chars.slice(0, 150).join("").split("\n").slice(0, 3).join("\n");
+      if (short.length === item.message.length) {
+        body.textContent = item.message;
+      } else {
+        const expand = document.createElement("button");
+        expand.className = "plain expand";
+        const update = () => {
+          const open = expanded.has(item.id);
+          body.textContent = open ? item.message : short.trimEnd() + "…";
+          expand.setAttribute("aria-expanded", String(open));
+          expand.textContent = open ? "Свернуть" : "Читать полностью";
+        };
+        expand.onclick = () => {
+          if (expanded.has(item.id)) expanded.delete(item.id);
+          else expanded.add(item.id);
+          update();
+        };
+        update();
+        row.append(expand);
+      }
+    }
+    return row;
+  }
+
+  function showPage(index, keepPosition = false) {
+    const query = search.value.toLowerCase().trim();
+    const filtered = historyRows.filter(item => (!textOnly || item.message) && item.search.includes(query));
+    const total = filtered.length;
+    const pages = Math.ceil(total / pageSize);
+    const anchor = keepPosition && (pageIndex || list.scrollTop || expanded.size) && list.firstChild?.dataset.id;
+    if (anchor) {
+      const position = filtered.findIndex(item => item.id === anchor);
+      if (position >= 0) index = Math.floor(position / pageSize);
+    }
+    pageIndex = Math.max(0, Math.min(index, pages - 1));
+    const start = pageIndex * pageSize;
+    const rows = filtered.slice(start, start + pageSize);
+    $("#historyRange").textContent = total ? `${start + 1}–${start + rows.length} из ${total}` : "Ничего не найдено";
+    $("#historyPages").hidden = pages <= 1;
+    $("#prevDonations").disabled = pageIndex === 0;
+    $("#nextDonations").disabled = pageIndex + 1 >= pages;
+    if (pages !== pageSelect.length) {
+      pageSelect.replaceChildren(...Array.from({ length: pages }, (_, i) => new Option(`${i + 1} / ${pages}`, String(i))));
+    }
+    pageSelect.selectedIndex = pageIndex;
+    const scroll = keepPosition ? list.scrollTop : 0;
+    list.replaceChildren(...rows.map(donationRow));
+    list.scrollTop = scroll;
+  }
+  pageSelect.onchange = () => showPage(+pageSelect.value);
+  $("#prevDonations").onclick = () => showPage(pageIndex - 1);
+  $("#nextDonations").onclick = () => showPage(pageIndex + 1);
+  search.oninput = () => showPage(0);
+  $("#withText").onclick = () => {
+    textOnly = !textOnly;
+    $("#withText").setAttribute("aria-pressed", String(textOnly));
+    showPage(0);
   };
+
   function renderDonations(d) {
-    $("#historyState").textContent = d.note || (d.items.length ? "Сначала новые · повтор виден в эфире" : "В списке пока нет донатов.");
-    const list = $("#donationList");
-    list.replaceChildren(...d.items.map(item => {
-      const row = document.createElement("div"), info = document.createElement("div");
-      const title = document.createElement("b"), stamp = document.createElement("small");
-      row.className = "line split";
-      title.textContent = (item.name || "Аноним") + " · " + item.amount;
-      stamp.textContent = [item.date, "№ " + item.id].filter(Boolean).join(" · ");
-      info.append(title, stamp);
-      const replay = document.createElement("button");
-      replay.textContent = "Повторить";
-      replay.onclick = () => showAlert({action:"replay",service:"da",id:item.id});
-      row.append(info, replay);
-      return row;
+    clearTimeout(historyTimer);
+    $("#reloadDonations").disabled = $("#olderDonations").disabled = false;
+    const count = d.items.length;
+    $("#historyCount").textContent = count;
+    $("#historyTools").hidden = $("#historyCount").hidden = $("#replayNote").hidden = !count;
+    $("#olderDonations").hidden = !d.more;
+    $("#historyState").textContent = d.note || (count === d.limit ? "Сохранены последние " + count + " донатов."
+      : count ? "" : "В списке пока нет донатов.");
+    if (!count) {
+      search.value = "";
+      textOnly = false;
+      $("#withText").setAttribute("aria-pressed", "false");
+      $("#replayNote").textContent = "";
+    } else if (!$("#replayNote").textContent) {
+      $("#replayNote").textContent = replayHint;
+    }
+    for (const id of expanded) if (!d.items.some(item => item.id === id)) expanded.delete(id);
+    historyRows = d.items.map(item => ({...item,
+      search: [item.name || "Аноним", item.message, item.amount, item.id, item.date].join(" ").toLowerCase()
     }));
+    showPage(pageIndex, true);
   }
   all("[data-test]").forEach(btn => btn.onclick = () => {
     const kind = btn.dataset.test;
@@ -510,8 +612,11 @@
       if (!overlays) $("#eventNote").textContent = "Открой сцену с источником Vox в OBS. Предпросмотр здесь не учитывается.";
       else $("#eventNote").textContent = "Тест виден на стриме. Деньги и вход в аккаунт не нужны.";
     }
-    else if (d.t === "presented") $("#eventNote").textContent = "Оверлей начал показ · " + new Date().toLocaleTimeString("ru-RU");
-    else if (d.t === "eventNote") $("#eventNote").textContent = d.text;
+    else if (d.t === "presented" || d.t === "eventNote") {
+      const text = d.t === "presented" ? "Оверлей начал показ · " + new Date().toLocaleTimeString("ru-RU") : d.text;
+      $("#eventNote").textContent = text;
+      if (!$("#replayNote").hidden && $("#replayNote").textContent !== replayHint) $("#replayNote").textContent = text;
+    }
     else if (d.t === "integration") {
       const card = document.querySelector(`[data-service="${d.service}"]`);
       const note = card.querySelector(".serviceStatus");
@@ -577,8 +682,7 @@
     ws.onclose = () => {
       $("main").inert = true;
       overlays = 0;
-      $("#donationList").replaceChildren();
-      $("#historyState").textContent = "Войди через DonationAlerts для загрузки истории.";
+      renderDonations({items:[], note:"Войди через DonationAlerts для загрузки истории."});
       $("#quickCopy").disabled = true;
       $("#showObs").disabled = true;
       $("#resetObs").disabled = true;

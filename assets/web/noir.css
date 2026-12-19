@@ -46,3 +46,62 @@
   0%, 100% { background-position: 0 100% }
   50% { background-position: 50% 100% }
 }
+
+
+/* Статичная фактура, без анимированных фильтров. Сетка оставляет коту квадрат
+   под репликой независимо от пропорций источника OBS. */
+.noir #stage.speaking {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / 100%;
+  justify-items: center;
+  align-items: end;
+  box-sizing: border-box;
+  padding: 1vmin 0 1.5vmin;
+}
+.noir #stage.speaking #bob {
+  margin: 0;
+  height: 100%;
+  width: auto;
+  aspect-ratio: 1;
+}
+.noir #stage.speaking #speech {
+  position: relative;
+  inset: auto;
+  width: 98vmin;
+  margin-bottom: 2.4vmin;
+  padding: 4vmin 7.5vmin;
+  background: url("/img/noir-speech.webp") center / 100% 100% no-repeat;
+  border: none;
+  border-radius: 0;
+  color: #fffaf3;
+  filter: none;
+  text-align: left;
+  font: 600 4.65vmin/1.15 "Segoe UI", sans-serif;
+}
+.noir #stage.speaking #speech::after {
+  inset: auto auto -.9vmin 36%;
+  width: 8vmin;
+  height: 4vmin;
+  transform: none;
+  border: 0;
+  background: #1d1b1a;
+  clip-path: polygon(0 0, 76% 0, 100% 100%);
+}
+.noir #speech b { font-weight: 650; -webkit-line-clamp: 2; text-wrap: wrap }
+.noir #speech em {
+  background: #c41117;
+  color: white;
+  font-style: normal;
+  font-weight: 800;
+  padding: 0 1.3vmin;
+  margin-right: .9vmin;
+  white-space: nowrap;
+}
+.noir #speech span:not(:empty) {
+  margin-top: 1.35vmin;
+  color: #f0eeea;
+  font-size: 4.15vmin;
+  font-weight: 450;
+  line-height: 1.2;
+  -webkit-line-clamp: 4;
+}

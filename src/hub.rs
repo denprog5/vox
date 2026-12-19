@@ -126,7 +126,7 @@ impl Hub {
         }
     }
 
-    // Донат не должен попадать в браузер даже скрытым, если текст выключен.
+    // Текст доступен в настройках. В оверлей и предпросмотр отправляем его только с разрешения.
     pub fn alert(&self, mut event: Value) {
         let sticky = self.sticky.lock().unwrap();
         if event["kind"] == "donation" {

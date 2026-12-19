@@ -39,6 +39,7 @@ static ASSETS: &[Asset] = &[
     asset!("/settings.css", "text/css; charset=utf-8", "settings.css"),
     asset!("/settings.js", "text/javascript; charset=utf-8", "settings.js"),
     asset!("/noir.css", "text/css; charset=utf-8", "noir.css"),
+    asset!("/img/noir-speech.webp", "image/webp", "img/noir-speech.webp"),
     asset!("/img/noir-seated.webp", "image/webp", "img/noir-seated.webp"),
     asset!("/img/noir-expressions.webp", "image/webp", "img/noir-expressions.webp"),
     asset!("/logo.png", "image/png", "logo.png"),

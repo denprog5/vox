@@ -24,6 +24,7 @@ struct Session {
     seen: VecDeque<String>,
     journal: Journal,
     history_at: Option<Instant>,
+    requested_at: Option<Instant>,
     history_ok: bool,
     http: ureq::Agent,
 }
@@ -44,6 +45,7 @@ pub(super) fn run(
         save: reply.is_some(),
         journal,
         history_at: None,
+        requested_at: None,
         history_ok: false,
         reply,
         seen: VecDeque::new(),
@@ -52,6 +54,15 @@ pub(super) fn run(
             .timeout(Duration::from_secs(12))
             .build(),
     };
+    if provider == Provider::Da {
+        let active = s.active.lock().unwrap();
+        if *active {
+            s.journal
+                .lock()
+                .unwrap()
+                .open(&s.hub, history::cache_path(), &s.auth.token);
+        }
+    }
     let mut delay = 3;
     while s.running() {
         if !s.history_ok {
@@ -176,20 +187,31 @@ impl Session {
     }
 
     fn sync_history(&mut self, live: bool) {
+        if self.requested_at.is_some_and(|t| t.elapsed().as_secs() < 2) {
+            return;
+        }
         let age = self
             .history_at
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(u64::MAX);
         let interval = if live { 30 } else { 10 };
-        {
+        let page = {
             let mut journal = self.journal.lock().unwrap();
-            if age < 2 || (age < interval && !journal.refresh) {
+            if age < interval && !journal.refresh && !journal.older {
                 return;
             }
-            journal.refresh = false;
+            // Чтение архива не должно откладывать сверку свежих донатов.
+            if age >= interval || journal.refresh {
+                1
+            } else {
+                journal.request_page()
+            }
+        };
+        let response = self.request(&format!("{DONATIONS}?page={page}"), None);
+        self.requested_at = Some(Instant::now());
+        if page == 1 {
+            self.history_at = self.requested_at;
         }
-        let response = self.request(DONATIONS, None);
-        self.history_at = Some(Instant::now());
         let Ok(active) = self.active.lock() else {
             return;
         };
@@ -198,19 +220,23 @@ impl Session {
         }
         let mut history = self.journal.lock().unwrap();
         let was_ok = self.history_ok;
-        self.history_ok = false;
-        match response {
-            Ok(body) => {
-                self.history_ok = apply_history(&body, &mut history, &self.hub);
+        let ok = match response {
+            Ok(body) => apply_history(&body, page, &mut history, &self.hub),
+            Err(err) => {
+                let reason = match err {
+                    ACCESS => "Для доступа к истории войдите через DonationAlerts заново.",
+                    _ if page > 1 => "Не удалось загрузить старые донаты. Попробуйте ещё раз.",
+                    _ => "История временно недоступна. Повторю автоматически.",
+                };
+                history.failed(&self.hub, reason);
+                false
             }
-            Err(ACCESS) => history.failed(
-                &self.hub,
-                "Для доступа к истории войдите через DonationAlerts заново.",
-            ),
-            _ => history.failed(
-                &self.hub,
-                "История временно недоступна. Повторю автоматически.",
-            ),
+        };
+        if page == 1 {
+            if !ok {
+                history.refresh = false;
+            }
+            self.history_ok = ok;
         }
         drop(history);
         drop(active);
@@ -490,7 +516,7 @@ fn subscription_confirmed(v: &Value, channel: &str) -> bool {
         || (result["type"] == 1 && result["channel"] == channel)
 }
 
-fn apply_history(body: &Value, history: &mut history::History, hub: &SharedHub) -> bool {
+fn apply_history(body: &Value, page: u64, history: &mut history::History, hub: &SharedHub) -> bool {
     let Some(rows) = body["data"].as_array() else {
         history.failed(hub, "DonationAlerts вернул неизвестный формат истории.");
         return false;
@@ -502,7 +528,7 @@ fn apply_history(body: &Value, history: &mut history::History, hub: &SharedHub) 
         history.failed(hub, "DonationAlerts вернул записи, но Vox не распознал ни одного доната. Проверьте обновления Vox.");
         return false;
     }
-    history.sync(batch, hub);
+    history.sync(batch, page, &body["meta"], hub);
     if skipped > 0 {
         history.failed(
             hub,
@@ -537,18 +563,25 @@ pub(super) fn donation(d: &Value) -> Option<(String, Value)> {
         _ => return None,
     };
     let currency = d["currency"].as_str()?;
-    let message = if d["message_type"]
+    let body = &d["message"];
+    let message_type = d["message_type"]
         .as_str()
-        .is_some_and(|t| t.eq_ignore_ascii_case("text"))
-    {
-        d["message"].as_str().unwrap_or("")
+        .or_else(|| body["type"].as_str())
+        .unwrap_or("")
+        .trim();
+    let message = if message_type.is_empty() || message_type.eq_ignore_ascii_case("text") {
+        body.as_str()
+            .or_else(|| body["content"].as_str())
+            .or_else(|| body["text"].as_str())
+            .unwrap_or("")
+            .trim()
     } else {
         ""
     };
     Some((
         id,
         json!({"t":"alert","kind":"donation","name":d["username"].as_str().unwrap_or(""),
-        "date":d["created_at"].as_str().unwrap_or(""),"amount":format!("{amount} {currency}"),"message":message.chars().take(180).collect::<String>()}),
+        "date":d["created_at"].as_str().unwrap_or(""),"amount":format!("{amount} {currency}"),"message":message.chars().take(4096).collect::<String>()}),
     ))
 }
 
@@ -651,7 +684,12 @@ mod tests {
             json!({"id":id,"name":"Donations","username":"Лис",
             "amount":id,"currency":"RUB","message_type":"text","message":"Скрыто"})
         };
-        assert!(apply_history(&json!({"data":[row(5)]}), &mut history, &hub));
+        assert!(apply_history(
+            &json!({"data":[row(5)]}),
+            1,
+            &mut history,
+            &hub
+        ));
         assert!(overlay.try_recv().is_err());
         assert!(history.replay("5", &hub));
         assert!(overlay.try_recv().unwrap().contains("5 RUB"));
@@ -660,12 +698,14 @@ mod tests {
         assert!(overlay.try_recv().unwrap().contains("8 RUB"));
         assert!(apply_history(
             &json!({"data":[row(8),row(7)]}),
+            1,
             &mut history,
             &hub
         ));
         assert!(overlay.try_recv().unwrap().contains("7 RUB"));
         assert!(apply_history(
             &json!({"data":[row(8),row(7),row(6)]}),
+            1,
             &mut history,
             &hub
         ));
@@ -680,6 +720,7 @@ mod tests {
         let mut history = history::History::default();
         assert!(!apply_history(
             &json!({"data":[{"unexpected":1}]}),
+            1,
             &mut history,
             &hub
         ));
@@ -692,6 +733,7 @@ mod tests {
         let valid = json!({"id":"24","name":"DONATIONS","amount":7,"currency":"RUB"});
         assert!(apply_history(
             &json!({"data":[valid,{}]}),
+            1,
             &mut history,
             &hub
         ));
@@ -707,6 +749,15 @@ mod tests {
         assert_eq!(id, "30530030");
         assert_eq!(alert["message"], "Рыбка");
         assert_eq!(alert["amount"], "500 RUB");
+        d["message_type"] = Value::Null;
+        let long = "Рыбка! ".repeat(100);
+        d["message"] = json!(long);
+        assert_eq!(donation(&d).unwrap().1["message"], long.trim());
+        d["message"] = json!({"type":"TEXT","content":"Привет! 🌊"});
+        assert_eq!(donation(&d).unwrap().1["message"], "Привет! 🌊");
+        d["message"] = json!({"type":"audio","content":"voice"});
+        assert_eq!(donation(&d).unwrap().1["message"], "");
+        d["message"] = "audio file".into();
         d["message_type"] = "audio".into();
         assert_eq!(donation(&d).unwrap().1["message"], "");
         d["name"] = "other".into();
@@ -767,6 +818,7 @@ mod tests {
             save: false,
             journal: Journal::default(),
             history_at: None,
+            requested_at: None,
             history_ok: false,
             reply: Some(tx),
             seen: VecDeque::new(),
@@ -795,6 +847,7 @@ mod tests {
             save: false,
             journal: Journal::default(),
             history_at: None,
+            requested_at: None,
             history_ok: false,
             reply: None,
             seen: VecDeque::new(),

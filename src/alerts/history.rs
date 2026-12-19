@@ -1,24 +1,76 @@
-//! Последние донаты хранятся только в памяти текущего входа.
-//! Снимок при входе заполняет список, но не выводит старые донаты на стрим.
+//! Кэш привязан к сохранённому входу DA. Архив и первый снимок не выходят в эфир.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 pub(super) type Journal = Arc<Mutex<History>>;
+type Rows = VecDeque<(String, Value)>;
+const LIMIT: usize = 240;
+
+pub(super) fn cache_path() -> PathBuf {
+    config::app_dir().join("donations.dpapi")
+}
+
+struct Cache {
+    path: PathBuf,
+    owner: [u8; 32],
+}
+
+impl Cache {
+    fn load(&self) -> Option<Rows> {
+        let bytes = protect(&std::fs::read(&self.path).ok()?, false)?;
+        let (owner, rows): ([u8; 32], Rows) = serde_json::from_slice(&bytes).ok()?;
+        (owner == self.owner && rows.len() <= LIMIT).then_some(rows)
+    }
+
+    fn save(&self, rows: &Rows) -> Option<()> {
+        let bytes = serde_json::to_vec(&(&self.owner, rows)).ok()?;
+        counter::write_atomic(&self.path, &protect(&bytes, true)?).ok()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct History {
-    rows: VecDeque<(String, Value)>,
+    rows: Rows,
     seen: VecDeque<String>,
-    // После первого снимка опоздавшие донаты могут иметь ID меньше уже полученного.
     initial_id: Option<u64>,
     pub refresh: bool,
+    pub older: bool,
+    page: u64,
+    last_page: u64,
+    cache: Option<Cache>,
+    unsaved: bool,
     note: String,
 }
 
 impl History {
+    pub fn open(&mut self, hub: &SharedHub, path: PathBuf, token: &str) {
+        let cache = Cache {
+            path,
+            owner: Sha256::digest(token.as_bytes()).into(),
+        };
+        if let Some(rows) = cache.load() {
+            self.rows = rows;
+            self.publish(hub);
+        }
+        self.cache = Some(cache);
+    }
+
     pub fn clear(&mut self, hub: &SharedHub) {
         *self = Self::default();
         self.publish(hub);
+    }
+
+    fn has_more(&self) -> bool {
+        self.page > 0 && self.page < self.last_page && self.rows.len() < LIMIT
+    }
+
+    pub fn request_page(&mut self) -> u64 {
+        if std::mem::take(&mut self.older) && self.has_more() {
+            return self.page + 1;
+        }
+        1
     }
 
     fn publish(&self, hub: &SharedHub) {
@@ -28,13 +80,28 @@ impl History {
             .map(|(id, event)| {
                 json!({
                     "id":id, "name":event["name"], "amount":event["amount"], "date":event["date"],
+                    "message":event["message"]
                 })
             })
             .collect();
+        let note = if self.unsaved && self.note.is_empty() {
+            "Не удалось сохранить историю на компьютере."
+        } else {
+            &self.note
+        };
         hub.sticky(
             "donations",
-            json!({"t":"donations","items":items,"note":self.note}).to_string(),
+            json!({"t":"donations","items":items,"note":note,
+            "more":self.has_more(),"limit":LIMIT})
+            .to_string(),
         );
+    }
+
+    fn changed(&mut self, hub: &SharedHub) {
+        if let Some(cache) = &self.cache {
+            self.unsaved = cache.save(&self.rows).is_none();
+        }
+        self.publish(hub);
     }
 
     pub fn failed(&mut self, hub: &SharedHub, reason: &str) {
@@ -42,9 +109,22 @@ impl History {
         self.publish(hub);
     }
 
-    fn remember(&mut self, id: String, mut event: Value, show: bool, hub: &SharedHub) {
+    fn remember(&mut self, id: String, mut event: Value, show: bool, hub: &SharedHub) -> bool {
+        // Второй источник может дополнить неполное событие. Повторно его не показываем.
+        if let Some((_, saved)) = self.rows.iter_mut().find(|(key, _)| key == &id) {
+            let mut changed = false;
+            for key in ["name", "date", "message"] {
+                if saved[key].as_str().unwrap_or("").is_empty()
+                    && event[key].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    saved[key] = event[key].take();
+                    changed = true;
+                }
+            }
+            return changed;
+        }
         if self.seen.contains(&id) {
-            return;
+            return false;
         }
         event["service"] = "da".into();
         if show {
@@ -55,15 +135,26 @@ impl History {
             self.seen.pop_front();
         }
         self.rows.push_front((id, event));
-        self.rows.truncate(50);
+        true
     }
 
     pub fn live(&mut self, id: String, event: Value, hub: &SharedHub) {
-        self.remember(id, event, true, hub);
-        self.publish(hub);
+        if self.remember(id, event, true, hub) {
+            self.rows.truncate(LIMIT);
+            self.changed(hub);
+        }
     }
 
-    pub fn sync(&mut self, mut batch: Vec<(String, Value)>, hub: &SharedHub) {
+    pub fn sync(
+        &mut self,
+        mut batch: Vec<(String, Value)>,
+        page: u64,
+        meta: &Value,
+        hub: &SharedHub,
+    ) {
+        let had_more = self.has_more();
+        self.page = self.page.max(page);
+        self.last_page = meta["last_page"].as_u64().unwrap_or(1);
         batch.sort_by_key(|(id, _)| id.parse::<u64>().unwrap_or_default());
         let first = self.initial_id.is_none();
         let initial = *self.initial_id.get_or_insert_with(|| {
@@ -73,24 +164,37 @@ impl History {
                 .max()
                 .unwrap_or_default()
         });
+        let mut changed = false;
         for (id, event) in batch {
-            let new = !first && id.parse::<u64>().is_ok_and(|number| number > initial);
-            if first || new || id.parse::<u64>().is_err() {
-                self.remember(id, event, new, hub);
-            }
+            let new = page == 1 && !first && id.parse::<u64>().is_ok_and(|number| number > initial);
+            changed |= self.remember(id, event, new, hub);
         }
-        self.rows
-            .make_contiguous()
-            .sort_by_key(|(id, _)| std::cmp::Reverse(id.parse::<u64>().unwrap_or_default()));
+        let notify = self.refresh
+            || first
+            || page > 1
+            || had_more != self.has_more()
+            || !self.note.is_empty();
+        if page == 1 {
+            self.refresh = false;
+        }
         self.note.clear();
-        self.publish(hub);
+        if changed {
+            self.rows
+                .make_contiguous()
+                .sort_by_key(|(id, _)| std::cmp::Reverse(id.parse::<u64>().unwrap_or_default()));
+            self.rows.truncate(LIMIT);
+            self.changed(hub);
+        } else if self.unsaved {
+            self.changed(hub);
+        } else if notify {
+            self.publish(hub);
+        }
     }
 
     pub fn replay(&self, id: &str, hub: &SharedHub) -> bool {
         let Some((_, event)) = self.rows.iter().find(|(key, _)| key == id) else {
             return false;
         };
-        // Только явная команда владельца. Сумма и имя всегда из API.
         hub.alert(event.clone());
         true
     }
@@ -112,12 +216,17 @@ mod tests {
         let hub = SharedHub::default();
         let (_, rx) = hub.add(Kind::Avatar);
         let mut history = History::default();
-        history.sync(vec![donation(102), donation(101)], &hub);
+        history.sync(vec![donation(102), donation(101)], 1, &Value::Null, &hub);
         assert!(rx.try_recv().is_err());
         let (id, event) = donation(104);
         history.live(id, event, &hub);
         assert!(rx.recv().unwrap().contains("104 RUB"));
-        history.sync(vec![donation(104), donation(103), donation(102)], &hub);
+        history.sync(
+            vec![donation(104), donation(103), donation(102)],
+            1,
+            &Value::Null,
+            &hub,
+        );
         assert!(rx.recv().unwrap().contains("103 RUB"));
         let (id, event) = donation(103);
         history.live(id, event, &hub);
@@ -130,12 +239,18 @@ mod tests {
         assert!(!history.replay("999", &hub));
         assert_eq!(history.rows.len(), 4);
         assert!(hub.add(Kind::Preview).1.try_recv().is_err());
+        assert_eq!(
+            hub.last("donations").unwrap()["items"][0]["message"],
+            "private"
+        );
         assert!(
-            !hub.last("donations")
+            hub.add(Kind::Settings)
+                .1
+                .try_recv()
                 .unwrap()
-                .to_string()
                 .contains("private")
         );
+        assert!(hub.add(Kind::Avatar).1.try_recv().is_err());
         history.clear(&hub);
         assert!(!history.replay("101", &hub));
         assert!(
@@ -147,18 +262,53 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_history_and_late_message_are_private_to_one_login() {
+        let path = std::env::temp_dir().join(format!("vox-history-{}.dpapi", std::process::id()));
+        let hub = SharedHub::default();
+        let (_, overlay) = hub.add(Kind::Avatar);
+        let mut history = History::default();
+        history.open(&hub, path.clone(), "one");
+        let (id, mut event) = donation(19);
+        event["message"] = "".into();
+        history.live(id, event, &hub);
+        assert!(overlay.try_recv().unwrap().contains("19 RUB"));
+        history.sync(vec![donation(19)], 1, &json!({"last_page":2}), &hub);
+        assert_eq!(history.request_page(), 1);
+        history.older = true;
+        assert_eq!(history.request_page(), 2);
+        history.sync(vec![donation(18)], 2, &json!({"last_page":2}), &hub);
+        assert!(!history.has_more());
+        assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("private"));
+        history.clear(&hub);
+        history.open(&hub, path.clone(), "two");
+        assert!(history.rows.is_empty());
+        history.clear(&hub);
+        history.open(&hub, path.clone(), "one");
+        assert_eq!(history.rows.len(), 2);
+        assert!(overlay.try_recv().is_err());
+        hub.sticky(
+            "cfg",
+            json!({"t":"cfg","cfg":{"donation_messages":true}}).to_string(),
+        );
+        assert!(overlay.try_recv().is_ok());
+        assert!(history.replay("19", &hub));
+        assert!(overlay.try_recv().unwrap().contains("private"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn no_replay_storm_on_first_fetch_or_after_errors() {
         let hub = SharedHub::default();
         let (_, rx) = hub.add(Kind::Avatar);
         let mut history = History::default();
         history.failed(&hub, "Сеть");
-        history.sync((1..=90).map(donation).collect(), &hub);
+        history.sync((1..=290).map(donation).collect(), 1, &Value::Null, &hub);
         assert!(rx.try_recv().is_err());
-        assert_eq!(history.rows.len(), 50);
+        assert_eq!(history.rows.len(), LIMIT);
         history.failed(&hub, "Сеть");
-        history.sync(vec![donation(92), donation(91)], &hub);
-        assert!(rx.recv().unwrap().contains("91 RUB"));
-        assert!(rx.recv().unwrap().contains("92 RUB"));
+        history.sync(vec![donation(292), donation(291)], 1, &Value::Null, &hub);
+        assert!(rx.recv().unwrap().contains("291 RUB"));
+        assert!(rx.recv().unwrap().contains("292 RUB"));
         assert!(rx.try_recv().is_err());
     }
 }

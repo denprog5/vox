@@ -277,6 +277,12 @@ impl Connections {
             Some("logout") => {
                 conn.pending = None;
                 conn.stop(hub);
+                if p == Provider::Da
+                    && let Err(e) = std::fs::remove_file(history::cache_path())
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    hub.send(true,&json!({"t":"eventNote","text":"Не удалось удалить локальную историю донатов."}).to_string());
+                }
                 let text = match std::fs::remove_file(p.path()) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         "Не удалось удалить сохранённый вход"
@@ -285,9 +291,14 @@ impl Connections {
                 };
                 p.status(hub, text, false, false);
             }
-            Some("refresh") if p == Provider::Da => {
+            Some(action @ ("refresh" | "older")) if p == Provider::Da => {
                 if *conn.active.lock().unwrap() {
-                    conn.journal.lock().unwrap().refresh = true;
+                    let mut history = conn.journal.lock().unwrap();
+                    if action == "older" {
+                        history.older = true;
+                    } else {
+                        history.refresh = true;
+                    }
                 } else {
                     conn.journal
                         .lock()

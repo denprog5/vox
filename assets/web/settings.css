@@ -62,11 +62,40 @@ button.plain { min-height: 24px; padding: 0; background: none; border: 0; color:
 .service .login { min-height: 46px }
 .delivery .line { flex-wrap: wrap }
 #eventNote { min-height: 1.5em }
-#donationList { max-height: 260px; overflow-y: auto }
-#donationList .line { margin-top: 10px; padding: 10px 0 0; border-top: 1px solid var(--edge) }
-#donationList b, #donationList small { display: block; overflow-wrap: anywhere; unicode-bidi: plaintext }
-#donationList small { margin-top: 3px; font-variant-numeric: tabular-nums }
-#donationList button { flex-shrink: 0 }
+#historyPanel { container-type: inline-size }
+#historyPanel > .line { flex-wrap: wrap }
+#historyCount { display: inline-block; vertical-align: 2px; margin-left: 5px; background: #302943; color: #cebcff; font-size: 12px; padding: 3px 8px; border-radius: 20px; letter-spacing: 0 }
+#historyPanel svg { width: 16px; height: 16px }
+#historyPanel .broadcast { margin-block: 15px 0; border: 0; border-radius: 12px; background: #22242e; padding: 12px 14px; cursor: pointer; flex-wrap: nowrap; font-weight: 600 }
+.broadcast small { display: block; margin-top: 3px; font-weight: 400; line-height: 1.3 }
+.broadcast:has(:checked) .offAir, .broadcast:not(:has(:checked)) .onAir { display: none }
+.broadcast .onAir { color: var(--warn) }
+.historySearch { margin-top: 16px; flex-wrap: wrap; gap: 8px }
+.historySearch label { position: relative; flex: 1 1 180px }
+.historySearch i { position: absolute; top: 12px; left: 12px; color: var(--muted) }
+#findDonation { width: 100%; background: var(--field); border-radius: 10px; height: 40px; border: 1px solid #383a49; padding-inline: 35px 9px; font-size: 13px }
+#findDonation::placeholder { color: var(--muted) }
+#withText { min-height: 40px; font-size: 13px; padding: 8px 12px }
+#withText[aria-pressed=true] { border-color: var(--accent); background: #332b4a; color: #dfd4ff }
+.historyNav { margin-block: 12px 8px; flex-wrap: wrap; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums }
+#historyPages { gap: 5px }
+#historyPages > * { min-height: 32px; padding: 5px 7px; border-radius: 8px; font-size: 13px }
+#historyPages select { flex: auto; width: auto; color: var(--text) }
+#donationList { max-height: min(460px, 55vh); overflow-y: auto; scrollbar-color: #494859 transparent; scrollbar-width: thin; overflow-wrap: anywhere }
+#donationList article { border-top: 1px solid var(--edge); padding: 13px 3px; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px 12px; align-items: start }
+.donor { flex-wrap: wrap; gap: 4px 10px }
+.donor b, .donationText { unicode-bidi: plaintext }
+.donor strong { color: var(--mint); font-weight: 650; font-variant-numeric: tabular-nums }
+#donationList small { display: block; margin-top: 2px; font-variant-numeric: tabular-nums; font-size: 12px }
+#donationList .replay { padding: 8px 10px; min-height: 34px; font-size: 13px; border-radius: 9px; gap: 5px }
+.replay svg { color: var(--accent) }
+.donationText { grid-column: 1/-1; white-space: pre-wrap; color: #dddde9; line-height: 1.5 }
+#donationList .expand { grid-column: 1/-1; justify-self: start }
+#olderDonations { margin-top: 10px; color: var(--accent); font-size: 13px }
+@container (max-width: 325px) {
+  #donationList .replay span { display: none }
+  #withText { flex: auto; min-height: 32px }
+}
 #eventTests .line { margin-block: 12px }
 #eventTests label { flex: 1 }
 #eventTests select { flex: 0 1 36% }

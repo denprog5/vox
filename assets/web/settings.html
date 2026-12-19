@@ -128,11 +128,36 @@
         <p class="serviceStatus" role="status">Проверяю подключение…</p>
         <button type="button" class="primary login wide" disabled>Войти через DonationAlerts</button>
       </div>
-      <div class="panel">
-        <div class="line split"><h2>Последние донаты</h2><button class="plain" id="reloadDonations">Обновить</button></div>
+      <div class="panel" id="historyPanel">
+        <div class="line split">
+          <h2>Последние донаты <span id="historyCount" hidden></span></h2>
+          <button class="plain" id="reloadDonations"><i data-icon="refresh"></i>Обновить</button>
+        </div>
+        <label class="setting broadcast">
+          <span>Показывать текст в эфире
+            <small class="offAir">В эфире только имя и сумма. Текст виден здесь.</small>
+            <small class="onAir">Кот покажет текст без модерации, в том числе при повторе.</small>
+          </span>
+          <input type="checkbox" id="donation_messages">
+        </label>
         <p id="historyState" role="status">Войди через DonationAlerts для загрузки истории.</p>
+        <div id="historyTools" hidden>
+          <div class="line historySearch">
+            <label><i data-icon="search"></i><input id="findDonation" type="search" autocomplete="off" placeholder="Поиск по донатам" title="Ник, текст, сумма или номер" aria-label="Поиск по загруженным донатам"></label>
+            <button id="withText" aria-pressed="false">С текстом</button>
+          </div>
+          <div class="line split historyNav">
+            <span id="historyRange" role="status"></span>
+            <div class="line" id="historyPages">
+              <button id="prevDonations" aria-label="Предыдущая страница"><i data-icon="back"></i></button>
+              <select id="donationPage" aria-label="Страница донатов"></select>
+              <button id="nextDonations" aria-label="Следующая страница"><i data-icon="next"></i></button>
+            </div>
+          </div>
+        </div>
         <div id="donationList"></div>
-        <p>«Повторить» снова покажет донат в оверлее Vox. Списаний и отправки в DonationAlerts нет.</p>
+        <button id="olderDonations" class="wide" hidden>Загрузить более ранние донаты</button>
+        <p id="replayNote" role="status" hidden></p>
       </div>
       <div class="panel service" data-service="twitch">
         <div class="line split"><h2>Twitch</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
@@ -145,8 +170,6 @@
         <p>Проверка покажет реплику и эмоцию в предпросмотре и в OBS.</p>
         <div id="eventTests"></div>
         <label class="slider">Длительность<input type="range" id="eat_seconds" min="2" max="30" step="1"><span class="val" id="eat_secondsV"></span></label>
-        <label class="setting">Показывать текст доната на стриме<input type="checkbox" id="donation_messages"></label>
-        <p>По умолчанию кот благодарит за донат и называет сумму. Текст зрителя выводится без модерации, если включить его показ.</p>
       </div>
     </section>
 
