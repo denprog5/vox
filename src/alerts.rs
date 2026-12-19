@@ -304,7 +304,13 @@ impl Connections {
             Some("test") => {
                 let mut event = match v["kind"].as_str() {
                     Some("donation") => {
-                        json!({"t":"alert","kind":"donation","name":"Лис","amount":"250 RUB","message":"На рыбку для кота!"})
+                        // Локальный тест проходит через тот же разбор, что и настоящее событие.
+                        let raw = json!({"id":0,"name":"Donations","username":"Лис","amount":250,
+                            "currency":"RUB","message_type":"text","message":"На рыбку для кота!"});
+                        let Some((_, event)) = live::donation(&raw) else {
+                            return;
+                        };
+                        event
                     }
                     Some("follow") => json!({"t":"alert","kind":"follow","name":"Лис"}),
                     Some("sub") => json!({"t":"alert","kind":"sub","name":"Лис"}),

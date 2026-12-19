@@ -200,15 +200,8 @@ impl Session {
         let was_ok = self.history_ok;
         self.history_ok = false;
         match response {
-            Ok(ref body) if body["data"].is_array() => {
-                let batch = body["data"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(donation)
-                    .collect();
-                history.sync(batch, &self.hub);
-                self.history_ok = true;
+            Ok(body) => {
+                self.history_ok = apply_history(&body, &mut history, &self.hub);
             }
             Err(ACCESS) => history.failed(
                 &self.hub,
@@ -297,6 +290,15 @@ impl Session {
                             if *active {
                                 self.journal.lock().unwrap().live(id, event, &self.hub);
                             }
+                        } else if result.pointer("/data/data").is_some() && self.running() {
+                            // Не терять уведомление молча. Запросить сверку без записи содержимого.
+                            self.journal.lock().unwrap().refresh = true;
+                            self.hub.send(
+                                true,
+                                &json!({"t":"eventNote","text":
+                                "Не удалось прочитать уведомление DonationAlerts. Сверяю историю…"})
+                                .to_string(),
+                            );
                         }
                     }
                     _ if v == json!({}) => ws.send(Message::text("{}")).map_err(|_| OFFLINE)?,
@@ -488,18 +490,45 @@ fn subscription_confirmed(v: &Value, channel: &str) -> bool {
         || (result["type"] == 1 && result["channel"] == channel)
 }
 
-fn publication(result: &Value) -> Option<(String, Value)> {
-    let data = result.pointer("/data/data")?;
-    donation(data.get("data").unwrap_or(data))
+fn apply_history(body: &Value, history: &mut history::History, hub: &SharedHub) -> bool {
+    let Some(rows) = body["data"].as_array() else {
+        history.failed(hub, "DonationAlerts вернул неизвестный формат истории.");
+        return false;
+    };
+    let batch: Vec<_> = rows.iter().filter_map(donation).collect();
+    let skipped = rows.len() - batch.len();
+    if skipped > 0 && batch.is_empty() {
+        // Не устанавливать начальную границу истории по ошибочному пустому снимку.
+        history.failed(hub, "DonationAlerts вернул записи, но Vox не распознал ни одного доната. Проверьте обновления Vox.");
+        return false;
+    }
+    history.sync(batch, hub);
+    if skipped > 0 {
+        history.failed(
+            hub,
+            &format!("Не удалось прочитать часть записей DonationAlerts ({skipped})."),
+        );
+    }
+    true
 }
 
-fn donation(d: &Value) -> Option<(String, Value)> {
-    if d.get("name").is_some_and(|name| name != "donation") {
-        return None;
+fn publication(result: &Value) -> Option<(String, Value)> {
+    let data = result.get("data")?;
+    let payload = data.get("data").unwrap_or(data);
+    donation(payload.get("data").unwrap_or(payload))
+}
+
+pub(super) fn donation(d: &Value) -> Option<(String, Value)> {
+    // В документации REST — "donation", в реальных публикациях DA встречается "Donations".
+    if let Some(name) = d.get("name").and_then(Value::as_str) {
+        let name = name.trim();
+        if !name.eq_ignore_ascii_case("donation") && !name.eq_ignore_ascii_case("donations") {
+            return None;
+        }
     }
     let id = match &d["id"] {
         Value::Number(n) => n.as_u64()?.to_string(),
-        Value::String(s) if !s.is_empty() => s.clone(),
+        Value::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
         _ => return None,
     };
     let amount = match &d["amount"] {
@@ -508,7 +537,10 @@ fn donation(d: &Value) -> Option<(String, Value)> {
         _ => return None,
     };
     let currency = d["currency"].as_str()?;
-    let message = if d["message_type"] == "text" {
+    let message = if d["message_type"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case("text"))
+    {
         d["message"].as_str().unwrap_or("")
     } else {
         ""
@@ -594,6 +626,78 @@ mod tests {
             assert_eq!(id, "100");
             assert_eq!(alert["amount"], "25.50 RUB");
         }
+    }
+
+    #[test]
+    fn da_plural_donations_from_socket_and_history() {
+        // DA Centrifugo возвращает также "Donations", в примере REST — "donation".
+        let data = json!({"id":809,"name":"Donations","username":"Лис","amount":27,
+            "currency":"RUB","message_type":"text","message":"На рыбку",
+            "created_at":"2026-12-19 18:47:00","is_shown":1,"shown_at":null});
+        let frame = json!({"channel":"$alerts:donation_3","data":{"data":data}});
+        let (id, alert) = publication(&frame).expect("оповещение DA не должно теряться");
+        assert_eq!(id, "809");
+        assert_eq!(alert["name"], "Лис");
+        assert_eq!(alert["amount"], "27 RUB");
+        assert_eq!(donation(&data), Some((id, alert)));
+    }
+
+    #[test]
+    fn history_and_websocket_share_the_same_id_and_manual_replay() {
+        let hub = SharedHub::default();
+        let (_, overlay) = hub.add(crate::hub::Kind::Avatar);
+        let mut history = history::History::default();
+        let row = |id: u64| {
+            json!({"id":id,"name":"Donations","username":"Лис",
+            "amount":id,"currency":"RUB","message_type":"text","message":"Скрыто"})
+        };
+        assert!(apply_history(&json!({"data":[row(5)]}), &mut history, &hub));
+        assert!(overlay.try_recv().is_err());
+        assert!(history.replay("5", &hub));
+        assert!(overlay.try_recv().unwrap().contains("5 RUB"));
+        let (id, alert) = publication(&json!({"data":{"data":row(8)}})).unwrap();
+        history.live(id, alert, &hub);
+        assert!(overlay.try_recv().unwrap().contains("8 RUB"));
+        assert!(apply_history(
+            &json!({"data":[row(8),row(7)]}),
+            &mut history,
+            &hub
+        ));
+        assert!(overlay.try_recv().unwrap().contains("7 RUB"));
+        assert!(apply_history(
+            &json!({"data":[row(8),row(7),row(6)]}),
+            &mut history,
+            &hub
+        ));
+        assert!(overlay.try_recv().unwrap().contains("6 RUB"));
+        assert!(overlay.try_recv().is_err());
+    }
+
+    #[test]
+    fn malformed_history_is_not_a_successful_empty_baseline() {
+        let hub = SharedHub::default();
+        let (_, overlay) = hub.add(crate::hub::Kind::Avatar);
+        let mut history = history::History::default();
+        assert!(!apply_history(
+            &json!({"data":[{"unexpected":1}]}),
+            &mut history,
+            &hub
+        ));
+        assert!(
+            !hub.last("donations").unwrap()["note"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        let valid = json!({"id":"24","name":"DONATIONS","amount":7,"currency":"RUB"});
+        assert!(apply_history(
+            &json!({"data":[valid,{}]}),
+            &mut history,
+            &hub
+        ));
+        assert!(overlay.try_recv().is_err());
+        assert!(history.replay("24", &hub));
+        assert!(overlay.try_recv().unwrap().contains("7 RUB"));
     }
 
     #[test]

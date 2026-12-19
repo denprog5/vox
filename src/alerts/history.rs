@@ -9,7 +9,8 @@ pub(super) type Journal = Arc<Mutex<History>>;
 pub(super) struct History {
     rows: VecDeque<(String, Value)>,
     seen: VecDeque<String>,
-    last_id: Option<u64>,
+    // После первого снимка опоздавшие донаты могут иметь ID меньше уже полученного.
+    initial_id: Option<u64>,
     pub refresh: bool,
     note: String,
 }
@@ -64,21 +65,23 @@ impl History {
 
     pub fn sync(&mut self, mut batch: Vec<(String, Value)>, hub: &SharedHub) {
         batch.sort_by_key(|(id, _)| id.parse::<u64>().unwrap_or_default());
-        let mut highest = self.last_id.unwrap_or(0);
+        let first = self.initial_id.is_none();
+        let initial = *self.initial_id.get_or_insert_with(|| {
+            batch
+                .iter()
+                .filter_map(|(id, _)| id.parse::<u64>().ok())
+                .max()
+                .unwrap_or_default()
+        });
         for (id, event) in batch {
-            let Ok(number) = id.parse::<u64>() else {
-                continue;
-            };
-            let new = self.last_id.is_some_and(|last| number > last);
-            highest = highest.max(number);
-            if self.last_id.is_none() || new {
+            let new = !first && id.parse::<u64>().is_ok_and(|number| number > initial);
+            if first || new || id.parse::<u64>().is_err() {
                 self.remember(id, event, new, hub);
             }
         }
         self.rows
             .make_contiguous()
             .sort_by_key(|(id, _)| std::cmp::Reverse(id.parse::<u64>().unwrap_or_default()));
-        self.last_id = Some(highest);
         self.note.clear();
         self.publish(hub);
     }
