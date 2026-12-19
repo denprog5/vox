@@ -11,6 +11,8 @@
     gift: "M3 8h18v4H3ZM5 12v9h14v-9m-7 9V8C0 8 8-4 12 8c4-12 12 0 0 0Z",
     hash: "M10 3 6 21M18 3l-4 18M4 9h17M3 15h17",
     settings: "M10 2h4l.7 2.8 2.1 1.1 2.7-.7 2.1 3.6-2 2V13l2 2.2-2.1 3.6-2.7-.8-2.1 1.2L14 22h-4l-.7-2.8L7.2 18l-2.7.8-2.1-3.6 2-2.2v-2.2l-2-2 2.1-3.6 2.7.7 2.1-1.1ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0Z",
+    heart: "M12 21 3 12C-3 5 7-1 12 6c5-7 15-1 9 6Z",
+    chat: "M3 4h18v13H11l-5 4v-4H3ZM9 8v5m6-5v5",
     search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
     back: "M15 5l-7 7 7 7", next: "M9 5l7 7-7 7",
     refresh: "M20 5v6h-6m6 0a8 8 0 1 0-1.5 6",
@@ -158,6 +160,7 @@
   // ---------- fill from config
   function showSkin() {
     document.body.classList.toggle("noir", cfg.noir);
+    $("#localCat").classList.toggle("mirrored", !!cfg.mirror_cat);
     for (const select of all("[data-event]")) {
       select.querySelector('[value="heart"]').hidden = !cfg.noir;
       select.querySelector('[value="money"]').hidden = !cfg.noir;
@@ -180,7 +183,7 @@
   function fill() {
     showSkin();
     for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce"]) $("#" + id).value = cfg[id];
-    for (const id of ["listening", "hotkeys", "breathing", "blink", "donation_messages", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
+    for (const id of ["listening", "hotkeys", "breathing", "blink", "mirror_cat", "donation_messages", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
     $("#shout_sens").value = cfg.shout_sens;
     for (const k in EMO) {
       document.querySelector(`[data-on=${k}]`).checked = cfg.emotions[k].on;
@@ -219,7 +222,7 @@
       labels(); set(patch);
     });
   }
-  for (const id of ["listening", "hotkeys", "breathing", "blink", "donation_messages", "autostart", "auto_update"]) {
+  for (const id of ["listening", "hotkeys", "breathing", "blink", "mirror_cat", "donation_messages", "autostart", "auto_update"]) {
     $("#" + id).addEventListener("change", (e) => { cfg[id] = e.target.checked; set({ [id]: cfg[id] }); controls(); });
   }
   document.querySelectorAll("[data-on]").forEach((el) => el.addEventListener("change", () => {
@@ -291,36 +294,88 @@
   $("#checkDonation").onclick = () => showAlert({action:"test",service:"da",kind:"donation"});
   const search = $("#findDonation"), list = $("#donationList"), pageSelect = $("#donationPage");
   const expanded = new Set(), pageSize = 5;
-  let historyRows = [], pageIndex = 0, textOnly = false, historyTimer;
-  const replayHint = "«Повторить» снова покажет донат в эфире без списания денег.";
+  const replayHint = "«Повторить» снова покажет событие в эфире. Списаний нет.";
+  const historyView = () => ({rows:[], query:"", filter:"", page:0, scroll:0, note:"", timer:null});
+  const journals = {da:historyView(), twitch:historyView()};
+  const serviceTitle = {da:"DonationAlerts", twitch:"Twitch"};
+  let source = "da", waitingReplay = false;
+  function historyStatus() {
+    const view = journals[source], count = view.rows.length;
+    const service = serviceTitle[source];
+    const empty = view.connected ? "Здесь появятся новые события." : "Подключи " + service + " в разделе «Подключения» ниже.";
+    $("#reloadDonations").disabled = $("#olderDonations").disabled = !!view.timer;
+    $("#olderDonations").hidden = !view.more;
+    $("#historyState").classList.toggle("empty", !view.note && !view.timer);
+    $("#historyState").textContent = view.note || (!count ? empty : "");
+    $("#historyTools").hidden = $("#replayNote").hidden = !count;
+    if (!waitingReplay) $("#replayNote").textContent = replayHint;
+  }
+
   function requestHistory(action) {
-    $("#historyState").textContent = action === "older" ? "Загружаю старые донаты…" : "Обновляю список…";
-    $("#reloadDonations").disabled = $("#olderDonations").disabled = true;
-    clearTimeout(historyTimer);
-    historyTimer = setTimeout(() => {
-      $("#reloadDonations").disabled = $("#olderDonations").disabled = false;
-      $("#historyState").textContent = "Жду ответа DonationAlerts. Можно повторить запрос.";
+    const service = source, view = journals[service];
+    view.note = action === "older" ? "Загружаю старые донаты…" : "Обновляю список…";
+    clearTimeout(view.timer);
+    view.timer = setTimeout(() => {
+      view.timer = null;
+      view.note = "Жду ответа " + serviceTitle[service] + ". Можно повторить запрос.";
+      if (source === service) historyStatus();
     }, 16000);
-    send({c:"integration",service:"da",action});
+    historyStatus();
+    send({c:"integration",service,action});
   }
   $("#reloadDonations").onclick = () => requestHistory("refresh");
   $("#olderDonations").onclick = () => requestHistory("older");
+  $("#mirror_cat").addEventListener("change", () => { showSkin(); flush(); });
   $("#donation_messages").addEventListener("change", flush);
 
-  function donationRow(item) {
+  function chooseHistory(service) {
+    journals[source].scroll = list.scrollTop;
+    source = service;
+    waitingReplay = false;
+    const view = journals[source], twitch = service === "twitch";
+    all("[data-history]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.history === service)));
+    $("#reloadDonations span").textContent = twitch ? "Обновить фолловеров" : "Обновить";
+    $("#twitchInfo").hidden = $("#twitchKind").hidden = !twitch;
+    $(".broadcast").hidden = $("#withText").hidden = twitch;
+    search.value = view.query;
+    search.placeholder = twitch ? "Поиск по нику" : "Поиск по донатам";
+    search.title = twitch ? "Ник или тип события" : "Ник, текст, сумма или номер";
+    search.setAttribute("aria-label", search.title);
+    historyStatus();
+    showPage(view.page);
+    list.scrollTop = view.scroll;
+  }
+  all("[data-history]").forEach(b => b.onclick = () => chooseHistory(b.dataset.history));
+  const typeNames = {follow:"Фоллов", sub:"Подписка", gift:"Подарочная подписка", resub:"Продление", raid:"Рейд"};
+  const typeIcons = {follow:"heart", sub:"star", gift:"gift", resub:"refresh", raid:"wave"};
+  const localTime = new Intl.DateTimeFormat("ru-RU", {dateStyle:"short", timeStyle:"medium"});
+  function eventRow(item) {
     const row = document.createElement("article");
     row.dataset.id = item.id;
     row.innerHTML = `<div><div class="line donor"><b></b><strong></strong></div><small></small></div>
       <button class="replay">${icon("undo")}<span>Повторить</span></button>`;
-    const name = item.name || "Аноним";
+    const name = item.name || "Аноним", label = item.amount || typeNames[item.type];
     row.querySelector("b").textContent = name;
-    row.querySelector("strong").textContent = item.amount;
-    const date = (item.date || "").replace(/^(\d{4})-(\d{2})-(\d{2})[ T](\d\d:\d\d).*$/, "$3.$2.$1 · $4");
-    row.querySelector("small").textContent = [date, "№ " + item.id, !item.message && "Без текста"].filter(Boolean).join(" · ");
+    row.querySelector("strong").textContent = label;
+    if (source === "twitch") {
+      row.className = "twitchRow";
+      const badge = document.createElement("span");
+      badge.className = "typeIcon";
+      badge.dataset.kind = item.type;
+      badge.innerHTML = icon(typeIcons[item.type]);
+      row.prepend(badge);
+      const time = Date.parse(item.date);
+      const audience = item.kind === "raid" && item.viewers != null ? "Зрителей · " + item.viewers : "";
+      row.querySelector("small").textContent = [Number.isFinite(time) && localTime.format(time), audience].filter(Boolean).join(" · ");
+    } else {
+      const date = (item.date || "").replace(/^(\d{4})-(\d{2})-(\d{2})[ T](\d\d:\d\d).*$/, "$3.$2.$1 · $4");
+      row.querySelector("small").textContent = [date, "№ " + item.id, !item.message && "Без текста"].filter(Boolean).join(" · ");
+    }
     const replay = row.querySelector(".replay");
-    replay.setAttribute("aria-label", "Повторить в эфире · " + name + " · " + item.amount);
+    replay.setAttribute("aria-label", "Повторить в эфире · " + name + " · " + label);
     replay.onclick = () => {
-      showAlert({action:"replay",service:"da",id:item.id});
+      waitingReplay = true;
+      showAlert({action:"replay",service:source,id:item.id});
       $("#replayNote").textContent = $("#eventNote").textContent;
     };
     if (item.message) {
@@ -353,16 +408,25 @@
   }
 
   function showPage(index, keepPosition = false) {
-    const query = search.value.toLowerCase().trim();
-    const filtered = historyRows.filter(item => (!textOnly || item.message) && item.search.includes(query));
+    const view = journals[source], query = view.query.toLowerCase().trim();
+    if (view.pending) {
+      view.rows = view.pending;
+      view.pending = null;
+    }
+    $("#showNew").hidden = true;
+    const filtered = view.rows.filter(item => {
+      if (view.filter === "text" ? !item.message : view.filter && item.type !== view.filter) return false;
+      return item.search.includes(query);
+    });
     const total = filtered.length;
     const pages = Math.ceil(total / pageSize);
-    const anchor = keepPosition && (pageIndex || list.scrollTop || expanded.size) && list.firstChild?.dataset.id;
+    const anchor = keepPosition && (view.page || list.scrollTop || (source === "da" && expanded.size)) && list.firstChild?.dataset.id;
     if (anchor) {
       const position = filtered.findIndex(item => item.id === anchor);
       if (position >= 0) index = Math.floor(position / pageSize);
     }
-    pageIndex = Math.max(0, Math.min(index, pages - 1));
+    const pageIndex = Math.max(0, Math.min(index, pages - 1));
+    view.page = pageIndex;
     const start = pageIndex * pageSize;
     const rows = filtered.slice(start, start + pageSize);
     $("#historyRange").textContent = total ? `${start + 1}–${start + rows.length} из ${total}` : "Ничего не найдено";
@@ -374,41 +438,69 @@
     }
     pageSelect.selectedIndex = pageIndex;
     const scroll = keepPosition ? list.scrollTop : 0;
-    list.replaceChildren(...rows.map(donationRow));
+    list.replaceChildren(...rows.map(eventRow));
     list.scrollTop = scroll;
   }
-  pageSelect.onchange = () => showPage(+pageSelect.value);
-  $("#prevDonations").onclick = () => showPage(pageIndex - 1);
-  $("#nextDonations").onclick = () => showPage(pageIndex + 1);
-  search.oninput = () => showPage(0);
-  $("#withText").onclick = () => {
-    textOnly = !textOnly;
-    $("#withText").setAttribute("aria-pressed", String(textOnly));
+  $("#showNew").onclick = () => {
+    const view = journals[source];
+    view.query = search.value = "";
+    view.filter = "";
+    if (source === "da") $("#withText").setAttribute("aria-pressed", "false");
+    else $("#twitchKind").value = "";
     showPage(0);
   };
+  pageSelect.onchange = () => showPage(+pageSelect.value);
+  $("#prevDonations").onclick = () => showPage(journals[source].page - 1);
+  $("#nextDonations").onclick = () => showPage(journals[source].page + 1);
+  search.oninput = () => { journals[source].query = search.value; showPage(0); };
+  $("#withText").onclick = () => {
+    journals.da.filter = journals.da.filter ? "" : "text";
+    $("#withText").setAttribute("aria-pressed", String(!!journals.da.filter));
+    showPage(0);
+  };
+  $("#twitchKind").onchange = e => { journals.twitch.filter = e.target.value; showPage(0); };
 
-  function renderDonations(d) {
-    clearTimeout(historyTimer);
-    $("#reloadDonations").disabled = $("#olderDonations").disabled = false;
+  function updateHistory(service, d) {
+    const view = journals[service];
+    const manual = !!view.timer;
+    clearTimeout(view.timer);
+    view.timer = null;
+    view.more = d.more;
+    view.note = d.note || "";
     const count = d.items.length;
-    $("#historyCount").textContent = count;
-    $("#historyTools").hidden = $("#historyCount").hidden = $("#replayNote").hidden = !count;
-    $("#olderDonations").hidden = !d.more;
-    $("#historyState").textContent = d.note || (count === d.limit ? "Сохранены последние " + count + " донатов."
-      : count ? "" : "В списке пока нет донатов.");
+    $(service === "da" ? "#historyCount" : "#twitchCount").textContent = count;
     if (!count) {
-      search.value = "";
-      textOnly = false;
-      $("#withText").setAttribute("aria-pressed", "false");
-      $("#replayNote").textContent = "";
-    } else if (!$("#replayNote").textContent) {
-      $("#replayNote").textContent = replayHint;
+      view.query = view.filter = "";
+      view.page = view.scroll = 0;
+      if (service === source) { search.value = ""; waitingReplay = false; }
+      if (service === "da") $("#withText").setAttribute("aria-pressed", "false");
+      else $("#twitchKind").value = "";
     }
-    for (const id of expanded) if (!d.items.some(item => item.id === id)) expanded.delete(id);
-    historyRows = d.items.map(item => ({...item,
-      search: [item.name || "Аноним", item.message, item.amount, item.id, item.date].join(" ").toLowerCase()
-    }));
-    showPage(pageIndex, true);
+    if (service === "da") {
+      for (const id of expanded) if (!d.items.some(item => item.id === id)) expanded.delete(id);
+    }
+    const rows = d.items.map(item => {
+      const type = item.gift ? "gift" : item.kind;
+      const fields = [item.name || "Аноним", item.message, item.amount, typeNames[type], item.date];
+      if (service === "da") fields.push(item.id);
+      return {...item, type, search:fields.join(" ").toLowerCase()};
+    });
+    // Сохраняем видимые строки под курсором, пока владелец выбирает повтор.
+    // Держим только один свежий снимок, даже если подряд пришло много событий.
+    const reading = source === service && list.childElementCount &&
+      (view.page || list.scrollTop || list.matches(":hover, :focus-within") || list.querySelector('[aria-expanded="true"]'));
+    if (!manual && reading && count && rows[0].id !== view.rows[0]?.id &&
+        Array.from(list.children).every(el => rows.some(item => item.id === el.dataset.id))) {
+      view.pending = rows;
+      $("#showNew").hidden = false;
+      return;
+    }
+    view.pending = null;
+    view.rows = rows;
+    if (source === service) {
+      historyStatus();
+      showPage(view.page, true);
+    }
   }
   all("[data-test]").forEach(btn => btn.onclick = () => {
     const kind = btn.dataset.test;
@@ -612,7 +704,8 @@
       $("#obsState").textContent = ok ? "OBS подключён" : d.status;
       $("#obsState").classList.toggle("ok", ok);
     }
-    else if (d.t === "donations") renderDonations(d);
+    else if (d.t === "donations") updateHistory("da", d);
+    else if (d.t === "twitchHistory") updateHistory("twitch", d);
     else if (d.t === "overlays") {
       overlays = d.count;
       $("#overlayState").textContent = overlays ? "Оверлей подключён" : "Нет внешнего оверлея";
@@ -623,7 +716,7 @@
     else if (d.t === "presented" || d.t === "eventNote") {
       const text = d.t === "presented" ? "Оверлей начал показ · " + new Date().toLocaleTimeString("ru-RU") : d.text;
       $("#eventNote").textContent = text;
-      if (!$("#replayNote").hidden && $("#replayNote").textContent !== replayHint) $("#replayNote").textContent = text;
+      if (waitingReplay) { $("#replayNote").textContent = text; waitingReplay = false; }
     }
     else if (d.t === "integration") {
       const card = document.querySelector(`[data-service="${d.service}"]`);
@@ -632,9 +725,12 @@
       note.classList.toggle("good", d.ok);
       card.querySelector(".logout").hidden = !d.canLogout;
       const login = card.querySelector(".login");
-      const title = card.querySelector("h2").textContent;
+      journals[d.service].connected = d.canLogout;
+      if (source === d.service && !journals[source].rows.length) historyStatus();
       login.disabled = false;
-      login.textContent = d.ok ? "Сменить аккаунт" : "Войти через " + title;
+      login.textContent = d.ok ? "Сменить аккаунт" : "Войти";
+      login.setAttribute("aria-label", login.textContent + " · " + serviceTitle[d.service]);
+      card.querySelector(".logout").setAttribute("aria-label", "Отключить " + serviceTitle[d.service]);
       login.classList.toggle("primary", !d.ok);
     }
     else if (d.t === "train") onTrain(d);
@@ -690,7 +786,7 @@
     ws.onclose = () => {
       $("main").inert = true;
       overlays = 0;
-      renderDonations({items:[], note:"Войди через DonationAlerts для загрузки истории."});
+      for (const name of Object.keys(journals)) updateHistory(name, {items:[]});
       $("#quickCopy").disabled = true;
       $("#showObs").disabled = true;
       $("#resetObs").disabled = true;

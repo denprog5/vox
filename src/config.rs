@@ -124,6 +124,7 @@ pub struct Config {
     pub bounce: f32,
     /// Чёрный кот с красными глазами. Отключение возвращает серого кота.
     pub noir: bool,
+    pub mirror_cat: bool,
     pub breathing: bool,
     pub blink: bool,
     pub emotions: BTreeMap<String, EmoCfg>,
@@ -175,6 +176,7 @@ impl Default for Config {
             shout_db: -14.0,
             bounce: 16.0,
             noir: true,
+            mirror_cat: false,
             breathing: true,
             blink: true,
             emotions,

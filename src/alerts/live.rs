@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
@@ -21,7 +20,6 @@ struct Session {
     active: Arc<Mutex<bool>>,
     save: bool,
     reply: Option<Sender<Value>>,
-    seen: VecDeque<String>,
     journal: Journal,
     history_at: Option<Instant>,
     requested_at: Option<Instant>,
@@ -48,19 +46,18 @@ pub(super) fn run(
         requested_at: None,
         history_ok: false,
         reply,
-        seen: VecDeque::new(),
         http: ureq::AgentBuilder::new()
             .redirects(0)
             .timeout(Duration::from_secs(12))
             .build(),
     };
-    if provider == Provider::Da {
+    {
         let active = s.active.lock().unwrap();
         if *active {
             s.journal
                 .lock()
                 .unwrap()
-                .open(&s.hub, history::cache_path(), &s.auth.token);
+                .open(&s.hub, history::cache_path(provider), &s.auth.token);
         }
     }
     let mut delay = 3;
@@ -85,6 +82,14 @@ pub(super) fn run(
                     let _ = reply.send(json!({"ok":false,"text":message}));
                 }
                 if message == ACCESS && provider == Provider::Twitch {
+                    let mut active = s.active.lock().unwrap();
+                    if *active {
+                        *active = false;
+                        s.journal.lock().unwrap().failed(
+                            &s.hub,
+                            "Для получения новых событий войдите в Twitch заново.",
+                        );
+                    }
                     break;
                 }
             }
@@ -141,33 +146,35 @@ impl Session {
         }
     }
 
-    fn emit(&mut self, id: String, mut event: Value) {
+    fn emit(&self, id: String, event: Value) {
         let active = self.active.lock().unwrap();
-        if !*active || self.seen.contains(&id) {
-            return;
+        if *active {
+            self.journal.lock().unwrap().live(id, event, &self.hub);
         }
-        if self.seen.len() == 512 {
-            self.seen.pop_front();
-        }
-        self.seen.push_back(id);
-        // Не sticky: после обновления страницы старые оповещения не проигрываются.
-        event["service"] = self.provider.key().into();
-        self.hub.alert(event);
     }
 
     fn request(&self, url: &str, body: Option<Value>) -> Result<Value> {
         if !self.running() {
             return Err(OFFLINE);
         }
+        Self::fetch(&self.http, self.provider, &self.auth, url, body)
+    }
+
+    fn fetch(
+        http: &ureq::Agent,
+        provider: Provider,
+        auth: &Credentials,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
         let method = if body.is_some() { "POST" } else { "GET" };
         let scheme = if url == VALIDATE { "OAuth" } else { "Bearer" };
-        let mut req = self
-            .http
+        let mut req = http
             .request(method, url)
-            .set("Authorization", &format!("{scheme} {}", self.auth.token))
+            .set("Authorization", &format!("{scheme} {}", auth.token))
             .set("Accept", "application/json");
-        if self.provider == Provider::Twitch {
-            req = req.set("Client-Id", &self.auth.client);
+        if provider == Provider::Twitch {
+            req = req.set("Client-Id", &auth.client);
         }
         let response = match body {
             Some(data) => req
@@ -346,6 +353,44 @@ impl Session {
         ))
     }
 
+    // Один запрос после входа и по кнопке. Не блокируем чтение EventSub.
+    fn sync_followers(&mut self, uid: &str) {
+        if self.requested_at.is_some_and(|t| t.elapsed().as_secs() < 3) {
+            return;
+        }
+        {
+            let mut history = self.journal.lock().unwrap();
+            if history.loading || (self.requested_at.is_some() && !history.refresh) {
+                return;
+            }
+            history.loading = true;
+            history.refresh = false;
+        }
+        self.requested_at = Some(Instant::now());
+        let url = format!(
+            "https://api.twitch.tv/helix/channels/followers?broadcaster_id={uid}&first=100"
+        );
+        let (http, auth) = (self.http.clone(), self.auth.clone());
+        let (active, journal, hub) = (self.active.clone(), self.journal.clone(), self.hub.clone());
+        thread::spawn(move || {
+            let response =
+                Self::fetch(&http, Provider::Twitch, &auth, &url, None).and_then(|v| followers(&v));
+            let running = active.lock().unwrap();
+            if !*running {
+                return;
+            }
+            let mut history = journal.lock().unwrap();
+            history.loading = false;
+            match response {
+                Ok(items) => history.followers(items, &hub),
+                Err(ACCESS) => {
+                    history.failed(&hub, "Для загрузки фолловеров войдите в Twitch заново.")
+                }
+                Err(_) => history.failed(&hub, "Не удалось обновить фолловеров. Повторите позже."),
+            }
+        });
+    }
+
     fn twitch(&mut self) -> Result<()> {
         let (uid, login) = self.validate()?;
         let mut checked = Instant::now();
@@ -404,6 +449,7 @@ impl Session {
         }
         let mut last = Instant::now();
         while self.running() {
+            self.sync_followers(&uid);
             if checked.elapsed().as_secs() >= 3500 {
                 if self.validate()?.0 != uid {
                     return Err(ACCESS);
@@ -596,11 +642,35 @@ fn confirmed_twitch(body: &Value, kind: &str, session: &str) -> bool {
     })
 }
 
+// Helix и EventSub сообщают об одном фоллове с разной точностью времени.
+fn follow(e: &Value) -> Option<(String, Value)> {
+    let user = e["user_id"].as_str()?;
+    let date = e["followed_at"].as_str()?;
+    let key = format!("follow-{user}-{}", date.get(..19)?);
+    Some((
+        key,
+        json!({"t":"alert","kind":"follow","name":e["user_name"].as_str()?, "date":date}),
+    ))
+}
+
+fn followers(body: &Value) -> Result<Vec<(String, Value)>> {
+    let rows = body["data"].as_array().ok_or(INVALID)?;
+    if rows.is_empty() && body["total"].as_u64().unwrap_or_default() > 0 {
+        return Err(ACCESS);
+    }
+    rows.iter().map(|row| follow(row).ok_or(INVALID)).collect()
+}
+
 fn twitch_event(v: &Value) -> Option<(String, Value)> {
     let id = v["metadata"]["message_id"].as_str()?.to_owned();
     let e = &v["payload"]["event"];
     let (kind, name) = match v["metadata"]["subscription_type"].as_str()? {
-        "channel.follow" => ("follow", &e["user_name"]),
+        "channel.follow" => {
+            if let Some(item) = follow(e) {
+                return Some(item);
+            }
+            ("follow", &e["user_name"])
+        }
         "channel.subscribe" => ("sub", &e["user_name"]),
         "channel.subscription.message" => ("resub", &e["user_name"]),
         "channel.raid" => ("raid", &e["from_broadcaster_user_name"]),
@@ -608,7 +678,7 @@ fn twitch_event(v: &Value) -> Option<(String, Value)> {
     };
     Some((
         id,
-        json!({"t":"alert","kind":kind,"name":name.as_str()?,"gift":e["is_gift"]==true,"viewers":e["viewers"].as_u64()}),
+        json!({"t":"alert","kind":kind,"date":v["metadata"]["message_timestamp"],"name":name.as_str()?,"gift":e["is_gift"]==true,"viewers":e["viewers"].as_u64()}),
     ))
 }
 
@@ -786,6 +856,51 @@ mod tests {
     }
 
     #[test]
+    fn twitch_history_is_private_and_imports_do_not_replay() {
+        use crate::hub::Kind;
+        let hub = SharedHub::default();
+        let (_, overlay) = hub.add(Kind::Avatar);
+        let mut history = history::History::new(Provider::Twitch);
+        let mut row =
+            json!({"user_id":"51","user_name":"Катя","followed_at":"2026-01-03T15:40:00Z"});
+        let archive = json!({"total":1,"data":[row]});
+        history.followers(followers(&archive).unwrap(), &hub);
+        assert!(overlay.try_recv().is_err());
+        assert!(hub.add(Kind::Preview).1.try_recv().is_err());
+        assert!(
+            hub.add(Kind::Settings)
+                .1
+                .try_recv()
+                .unwrap()
+                .contains("Катя")
+        );
+        row["followed_at"] = "2026-01-03T15:40:00.100Z".into();
+        let msg = json!({"metadata":{"message_id":"abc","subscription_type":"channel.follow"},"payload":{"event":row}});
+        let (id, alert) = twitch_event(&msg).unwrap();
+        history.live(id.clone(), alert.clone(), &hub);
+        history.live(id.clone(), alert, &hub);
+        history.followers(followers(&archive).unwrap(), &hub);
+        assert_eq!(overlay.try_iter().count(), 1);
+        assert_eq!(
+            hub.last("twitchHistory").unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(history.replay(&id, &hub));
+        let replay: Value = serde_json::from_str(&overlay.try_recv().unwrap()).unwrap();
+        assert_eq!(replay["kind"], "follow");
+        assert_eq!(replay["service"], "twitch");
+        assert!(replay.get("imported").is_none());
+        assert!(hub.last("donations").is_none());
+        assert!(hub.add(Kind::Avatar).1.try_recv().is_err());
+        history.clear(&hub);
+        assert!(!history.replay(&id, &hub));
+        assert!(followers(&json!({"total":20,"data":[]})).is_err());
+    }
+
+    #[test]
     fn twitch_notification_types() {
         for (subscription, kind) in [
             ("channel.follow", "follow"),
@@ -821,7 +936,6 @@ mod tests {
             requested_at: None,
             history_ok: false,
             reply: Some(tx),
-            seen: VecDeque::new(),
             http: ureq::AgentBuilder::new().build(),
         };
         s.connected("Недоступны подписки", false);
@@ -836,8 +950,8 @@ mod tests {
     fn no_duplicate_late_or_replayed_events() {
         let hub = SharedHub::default();
         let (_, rx) = hub.add(crate::hub::Kind::Avatar);
-        let mut s = Session {
-            provider: Provider::Da,
+        let s = Session {
+            provider: Provider::Twitch,
             hub: hub.clone(),
             auth: Credentials {
                 client: String::new(),
@@ -850,7 +964,6 @@ mod tests {
             requested_at: None,
             history_ok: false,
             reply: None,
-            seen: VecDeque::new(),
             http: ureq::AgentBuilder::new().build(),
         };
         for _ in 0..2 {

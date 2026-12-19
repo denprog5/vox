@@ -12,14 +12,16 @@
      анимации идут шагами (steps): дыхание ~10 кадров в секунду, разговор ~15–20, а не 30–60.
      В покое без дыхания кошка не рисуется вовсе, кроме моргания. Подпрыгивание — без
      плавного перехода: кадр только на новое значение громкости (не чаще 20 раз в секунду). */
-  #bob { width: 90vmin; height: 90vmin; will-change: transform; }
+  /* Один и тот же квадрат для кота в покое и при любом числе строк. */
+  #stage { --cat-size: min(85vw, 61vh); --lines: 4 }
+  #bob { width: var(--cat-size); height: var(--cat-size); margin-bottom: 2vmin; will-change: transform }
+  #stage.mirrored #bob { scale: -1 1 }
   #cat { position: relative; width: 100%; height: 100%; transform-origin: 50% 100%; will-change: transform; }
-  .noir #bob { margin-bottom: 2vmin; width: 85vmin; height: 85vmin }
   .noir #cat { transform-origin: 50% 82% }
   .noir .a-sing #cat { transform-origin: 50% 94% }
   #speech {
     display: none; position: absolute; z-index: 1;
-    left: calc(50% - 46vmin); bottom: 63vmin; width: 79vmin; box-sizing: border-box;
+    left: 0; right: 0; margin-inline: auto; bottom: calc(var(--cat-size) + 5vmin); width: 90vmin; box-sizing: border-box;
     background: #fffaf0; color: #141216; border: .85vmin solid #151217;
     border-radius: 6vmin; padding: 2.4vmin 4vmin 2.9vmin;
     filter: drop-shadow(.75vmin 1vmin 0 #171219);
@@ -33,17 +35,12 @@
   }
   #speech b, #speech span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
   #speech b { font-weight: 850; text-wrap: balance }
-  #speech span { -webkit-line-clamp: 4; unicode-bidi: plaintext }
+  #speech span { -webkit-line-clamp: var(--lines); unicode-bidi: plaintext }
   #speech span:not(:empty) { font-size: 3.8vmin; margin-top: 1vmin; color: #772222; font-weight: 650 }
   #stage.speaking #speech { display: block; animation: appear .18s ease-out }
-  #stage.speaking #bob { width: 60vmin; height: 60vmin; margin-left: 17vmin; margin-bottom: 2vmin }
   @keyframes appear { from { transform: translateY(2vmin) scale(.93) } }
-  @media (min-aspect-ratio: 3/2) {
-    #stage.speaking #bob { width: 78vmin; height: 78vmin; margin-left: 68vmin }
-    #speech { left: calc(50% - 72vmin); width: 73vmin; bottom: 46vmin; font-size: 5.3vmin }
-    #speech::after { left: auto; right: -3.5vmin; bottom: 29%; transform: rotate(-45deg) }
-    #speech b { -webkit-line-clamp: 3 }
-    #speech span { -webkit-line-clamp: 5 }
+  @media (min-aspect-ratio: 4/5) {
+    #stage { --lines: 3 }
   }
   #ink { display: none }
   .noir #ink { display: block; width: 100%; height: 100% }
@@ -281,6 +278,7 @@
           for (const event of queue) delete event.message;
         }
         skin(cfg.noir);
+        stage.classList.toggle("mirrored", !!cfg.mirror_cat);
         stage.classList.toggle("no-breath", !cfg.breathing);
         render();
       }

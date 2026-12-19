@@ -80,27 +80,9 @@
   74% { background-position: 100% 100% }
 }
 
-/* Статичная фактура, без анимированных фильтров. Сетка оставляет коту квадрат
-   под репликой независимо от пропорций источника OBS. */
-.noir #stage.speaking {
-  display: grid;
-  grid-template: auto minmax(0, 1fr) / 100%;
-  justify-items: center;
-  align-items: end;
-  box-sizing: border-box;
-  padding: 1vmin 0 1.5vmin;
-}
-.noir #stage.speaking #bob {
-  margin: 0;
-  height: 100%;
-  width: auto;
-  aspect-ratio: 1;
-}
+/* Реплика располагается в свободной области над котом. */
 .noir #stage.speaking #speech {
-  position: relative;
-  inset: auto;
   width: 98vmin;
-  margin-bottom: 2.4vmin;
   padding: 4vmin 7.5vmin;
   background: url("/img/noir-speech.webp") center / 100% 100% no-repeat;
   border: none;
@@ -135,5 +117,9 @@
   font-size: 4.15vmin;
   font-weight: 450;
   line-height: 1.2;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: var(--lines);
+}
+@media (min-aspect-ratio: 4/5) {
+  .noir #stage.speaking #speech { padding-block: 3vmin; font-size: 4.2vmin }
+  .noir #speech span:not(:empty) { font-size: 3.9vmin }
 }

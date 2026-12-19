@@ -102,12 +102,14 @@
           <button type="button" data-skin="noir" aria-pressed="false"><img src="/img/noir-seated.webp" alt="">Нуар</button>
           <button type="button" data-skin="classic" aria-pressed="false"><img src="/img/idle.webp" alt="">Классика</button>
         </div>
+        <label class="setting">Отразить кота по горизонтали<input type="checkbox" id="mirror_cat"></label>
+        <p>Текст останется прямым. В OBS оставь источник без отражения.</p>
       </div>
       <div class="panel">
         <div class="line split"><h2>Подключение к OBS</h2><span id="obsState">OBS…</span></div>
         <p>Источники → + → Браузер</p>
         <div class="line"><input id="url" type="text" readonly aria-label="Ссылка на аватар"><button id="copyUrl" class="primary">Копировать</button></div>
-        <p>Вставь ссылку в URL. Размер 600 × 600, «Локальный файл» выключен.</p>
+        <p>Вставь ссылку в URL. Задай ширину <b>600</b> и высоту <b>840</b>. Сверху останется место для реплик. Отключи «Локальный файл».</p>
       </div>
       <div class="panel"><h2>Анимация</h2>
         <label class="slider">Подпрыгивание<input type="range" id="bounce" min="0" max="40" step="1"><span class="val" id="bounceV"></span></label>
@@ -122,16 +124,14 @@
         <div class="line split"><h2 id="overlayState">Проверяю оверлей…</h2><button class="plain" id="checkDonation">Тест доната</button></div>
         <p id="eventNote" role="status">Тест виден на стриме. Деньги и вход в аккаунт не нужны.</p>
       </div>
-      <div class="panel service" data-service="da">
-        <div class="line split"><h2>DonationAlerts</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
-        <p>Донаты</p>
-        <p class="serviceStatus" role="status">Проверяю подключение…</p>
-        <button type="button" class="primary login wide" disabled>Войти через DonationAlerts</button>
-      </div>
       <div class="panel" id="historyPanel">
         <div class="line split">
-          <h2>Последние донаты <span id="historyCount" hidden></span></h2>
-          <button class="plain" id="reloadDonations"><i data-icon="refresh"></i>Обновить</button>
+          <h2>История событий</h2>
+          <button class="plain" id="reloadDonations"><i data-icon="refresh"></i><span>Обновить</span></button>
+        </div>
+        <div class="historyTabs" role="group" aria-label="Источник событий">
+          <button data-history="da" aria-pressed="true"><i data-icon="gift"></i>Донаты <span id="historyCount">0</span></button>
+          <button data-history="twitch" aria-pressed="false"><i data-icon="chat"></i>Twitch <span id="twitchCount">0</span></button>
         </div>
         <label class="setting broadcast">
           <span>Показывать текст в эфире
@@ -140,17 +140,26 @@
           </span>
           <input type="checkbox" id="donation_messages">
         </label>
+        <p id="twitchInfo" hidden>При подключении Vox загружает до 100 последних фолловеров. Подписки и рейды появляются по мере получения.</p>
         <p id="historyState" role="status">Войди через DonationAlerts для загрузки истории.</p>
         <div id="historyTools" hidden>
           <div class="line historySearch">
             <label><i data-icon="search"></i><input id="findDonation" type="search" autocomplete="off" placeholder="Поиск по донатам" title="Ник, текст, сумма или номер" aria-label="Поиск по загруженным донатам"></label>
             <button id="withText" aria-pressed="false">С текстом</button>
+            <select id="twitchKind" aria-label="Тип события Twitch" hidden>
+              <option value="">Все события</option><option value="follow">Фолловы</option>
+              <option value="sub">Подписки</option><option value="gift">Подарочные</option>
+              <option value="resub">Продления</option><option value="raid">Рейды</option>
+            </select>
           </div>
           <div class="line split historyNav">
-            <span id="historyRange" role="status"></span>
+            <div class="historyPosition">
+              <span id="historyRange" role="status"></span>
+              <button id="showNew" class="plain" hidden>К новым событиям</button>
+            </div>
             <div class="line" id="historyPages">
               <button id="prevDonations" aria-label="Предыдущая страница"><i data-icon="back"></i></button>
-              <select id="donationPage" aria-label="Страница донатов"></select>
+              <select id="donationPage" aria-label="Страница истории"></select>
               <button id="nextDonations" aria-label="Следующая страница"><i data-icon="next"></i></button>
             </div>
           </div>
@@ -159,11 +168,16 @@
         <button id="olderDonations" class="wide" hidden>Загрузить более ранние донаты</button>
         <p id="replayNote" role="status" hidden></p>
       </div>
-      <div class="panel service" data-service="twitch">
-        <div class="line split"><h2>Twitch</h2><button type="button" class="plain logout" hidden>Отключить</button></div>
-        <p>Фолловеры, подписки (включая подарочные), продления, объявленные в чате, и рейды</p>
-        <p class="serviceStatus" role="status">Проверяю подключение…</p>
-        <button type="button" class="primary login wide" disabled>Войти через Twitch</button>
+      <div class="panel accounts">
+        <h2>Подключения</h2>
+        <div class="service" data-service="da">
+          <div><h3>DonationAlerts</h3><p class="serviceStatus" role="status">Проверяю подключение…</p></div>
+          <div><button class="primary login" disabled>Войти</button><button class="plain logout" hidden>Отключить</button></div>
+        </div>
+        <div class="service" data-service="twitch">
+          <div><h3>Twitch</h3><p class="serviceStatus" role="status">Проверяю подключение…</p></div>
+          <div><button class="primary login" disabled>Войти</button><button class="plain logout" hidden>Отключить</button></div>
+        </div>
       </div>
       <div class="panel">
         <h2>Реакции кота</h2>

@@ -1,4 +1,4 @@
-//! Кэш привязан к сохранённому входу DA. Архив и первый снимок не выходят в эфир.
+//! Кэш привязан к сохранённому входу сервиса. Архив и первый снимок не выходят в эфир.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -8,8 +8,11 @@ pub(super) type Journal = Arc<Mutex<History>>;
 type Rows = VecDeque<(String, Value)>;
 const LIMIT: usize = 240;
 
-pub(super) fn cache_path() -> PathBuf {
-    config::app_dir().join("donations.dpapi")
+pub(super) fn cache_path(provider: Provider) -> PathBuf {
+    config::app_dir().join(match provider {
+        Provider::Da => "donations.dpapi",
+        Provider::Twitch => "twitch-events.dpapi",
+    })
 }
 
 struct Cache {
@@ -21,7 +24,12 @@ impl Cache {
     fn load(&self) -> Option<Rows> {
         let bytes = protect(&std::fs::read(&self.path).ok()?, false)?;
         let (owner, rows): ([u8; 32], Rows) = serde_json::from_slice(&bytes).ok()?;
-        (owner == self.owner && rows.len() <= LIMIT).then_some(rows)
+        (owner == self.owner
+            && rows.len() <= LIMIT
+            && rows
+                .iter()
+                .all(|(_, event)| event.is_object() && event["t"] == "alert"))
+        .then_some(rows)
     }
 
     fn save(&self, rows: &Rows) -> Option<()> {
@@ -32,11 +40,13 @@ impl Cache {
 
 #[derive(Default)]
 pub(super) struct History {
+    provider: Provider,
     rows: Rows,
     seen: VecDeque<String>,
     initial_id: Option<u64>,
     pub refresh: bool,
     pub older: bool,
+    pub loading: bool,
     page: u64,
     last_page: u64,
     cache: Option<Cache>,
@@ -45,6 +55,13 @@ pub(super) struct History {
 }
 
 impl History {
+    pub fn new(provider: Provider) -> Self {
+        Self {
+            provider,
+            ..Self::default()
+        }
+    }
+
     pub fn open(&mut self, hub: &SharedHub, path: PathBuf, token: &str) {
         let cache = Cache {
             path,
@@ -58,7 +75,7 @@ impl History {
     }
 
     pub fn clear(&mut self, hub: &SharedHub) {
-        *self = Self::default();
+        *self = Self::new(self.provider);
         self.publish(hub);
     }
 
@@ -74,14 +91,21 @@ impl History {
     }
 
     fn publish(&self, hub: &SharedHub) {
+        let key = if self.provider == Provider::Da {
+            "donations"
+        } else {
+            "twitchHistory"
+        };
         let items: Vec<_> = self
             .rows
             .iter()
             .map(|(id, event)| {
-                json!({
-                    "id":id, "name":event["name"], "amount":event["amount"], "date":event["date"],
-                    "message":event["message"]
-                })
+                if self.provider == Provider::Da {
+                    json!({"id":id,"name":event["name"],"amount":event["amount"],"date":event["date"],"message":event["message"]})
+                } else {
+                    json!({"id":id,"name":event["name"],"kind":event["kind"],"date":event["date"],
+                        "gift":event["gift"],"viewers":event["viewers"]})
+                }
             })
             .collect();
         let note = if self.unsaved && self.note.is_empty() {
@@ -90,8 +114,8 @@ impl History {
             &self.note
         };
         hub.sticky(
-            "donations",
-            json!({"t":"donations","items":items,"note":note,
+            key,
+            json!({"t":key,"items":items,"note":note,
             "more":self.has_more(),"limit":LIMIT})
             .to_string(),
         );
@@ -113,6 +137,16 @@ impl History {
         // Второй источник может дополнить неполное событие. Повторно его не показываем.
         if let Some((_, saved)) = self.rows.iter_mut().find(|(key, _)| key == &id) {
             let mut changed = false;
+            // Helix может ответить быстрее, чем придёт живой фоллов из EventSub.
+            if show
+                && saved
+                    .as_object_mut()
+                    .and_then(|e| e.remove("imported"))
+                    .is_some()
+            {
+                hub.alert(saved.clone());
+                changed = true;
+            }
             for key in ["name", "date", "message"] {
                 if saved[key].as_str().unwrap_or("").is_empty()
                     && event[key].as_str().is_some_and(|s| !s.is_empty())
@@ -126,7 +160,7 @@ impl History {
         if self.seen.contains(&id) {
             return false;
         }
-        event["service"] = "da".into();
+        event["service"] = self.provider.key().into();
         if show {
             hub.alert(event.clone());
         }
@@ -142,6 +176,24 @@ impl History {
         if self.remember(id, event, true, hub) {
             self.rows.truncate(LIMIT);
             self.changed(hub);
+        }
+    }
+
+    pub fn followers(&mut self, batch: Vec<(String, Value)>, hub: &SharedHub) {
+        let mut changed = false;
+        for (id, mut event) in batch {
+            event["imported"] = true.into();
+            changed |= self.remember(id, event, false, hub);
+        }
+        self.note.clear();
+        if changed {
+            self.rows
+                .make_contiguous()
+                .sort_by(|(_, a), (_, b)| b["date"].as_str().cmp(&a["date"].as_str()));
+            self.rows.truncate(LIMIT);
+            self.changed(hub);
+        } else {
+            self.publish(hub);
         }
     }
 
@@ -195,7 +247,11 @@ impl History {
         let Some((_, event)) = self.rows.iter().find(|(key, _)| key == id) else {
             return false;
         };
-        hub.alert(event.clone());
+        let mut alert = event.clone();
+        if let Some(fields) = alert.as_object_mut() {
+            fields.remove("imported");
+        }
+        hub.alert(alert);
         true
     }
 }

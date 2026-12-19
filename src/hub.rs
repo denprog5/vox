@@ -56,7 +56,7 @@ impl Hub {
         // Снимок и регистрация под одной блокировкой с публикацией.
         let sticky = self.sticky.lock().unwrap();
         for (key, msg) in sticky.iter() {
-            if matches!(*key, "donations" | "da" | "twitch") && kind != Kind::Settings {
+            if matches!(*key, "donations" | "twitchHistory" | "da" | "twitch") && kind != Kind::Settings {
                 continue;
             }
             let _ = tx.send(msg.clone());
@@ -119,7 +119,7 @@ impl Hub {
     pub fn sticky(&self, key: &'static str, msg: String) {
         let mut sticky = self.sticky.lock().unwrap();
         let old = sticky.insert(key, msg.clone());
-        self.send(matches!(key, "donations" | "da" | "twitch"), &msg);
+        self.send(matches!(key, "donations" | "twitchHistory" | "da" | "twitch"), &msg);
         drop(sticky);
         if matches!(key, "obs" | "swears") && old.as_deref() != Some(msg.as_str()) {
             win::notify_main(win::EV_REFRESH);

@@ -19,8 +19,9 @@ use windows_sys::Win32::Security::Cryptography::{
 
 use crate::{config, counter, hub::SharedHub, win};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 enum Provider {
+    #[default]
     Da,
     Twitch,
 }
@@ -78,7 +79,7 @@ impl Provider {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Credentials {
     client: String,
     token: String,
@@ -148,7 +149,7 @@ impl Connections {
                 provider,
                 pending: None,
                 active: Arc::default(),
-                journal: Journal::default(),
+                journal: Arc::new(Mutex::new(history::History::new(provider))),
             };
             provider.status(&hub, "Не подключено", false, false);
             let path = provider.path();
@@ -277,11 +278,10 @@ impl Connections {
             Some("logout") => {
                 conn.pending = None;
                 conn.stop(hub);
-                if p == Provider::Da
-                    && let Err(e) = std::fs::remove_file(history::cache_path())
+                if let Err(e) = std::fs::remove_file(history::cache_path(p))
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
-                    hub.send(true,&json!({"t":"eventNote","text":"Не удалось удалить локальную историю донатов."}).to_string());
+                    hub.send(true,&json!({"t":"eventNote","text":"Не удалось удалить локальную историю событий."}).to_string());
                 }
                 let text = match std::fs::remove_file(p.path()) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -291,7 +291,7 @@ impl Connections {
                 };
                 p.status(hub, text, false, false);
             }
-            Some(action @ ("refresh" | "older")) if p == Provider::Da => {
+            Some(action @ ("refresh" | "older")) if action == "refresh" || p == Provider::Da => {
                 if *conn.active.lock().unwrap() {
                     let mut history = conn.journal.lock().unwrap();
                     if action == "older" {
@@ -300,16 +300,23 @@ impl Connections {
                         history.refresh = true;
                     }
                 } else {
-                    conn.journal
-                        .lock()
-                        .unwrap()
-                        .failed(hub, "Подключите DonationAlerts для загрузки истории.");
+                    conn.journal.lock().unwrap().failed(
+                        hub,
+                        if p == Provider::Da {
+                            "Подключите DonationAlerts для загрузки истории."
+                        } else {
+                            "Подключите Twitch для загрузки фолловеров."
+                        },
+                    );
                 }
             }
-            Some("replay") if p == Provider::Da => {
+            Some("replay") => {
                 let id = v["id"].as_str().unwrap_or_default();
                 if !conn.journal.lock().unwrap().replay(id, hub) {
-                    hub.send(true, &json!({"t":"eventNote","text":"Доната уже нет в списке. Обновите историю."}).to_string());
+                    hub.send(
+                        true,
+                        &json!({"t":"eventNote","text":"События уже нет в истории."}).to_string(),
+                    );
                 }
             }
             Some("test") => {
@@ -340,9 +347,7 @@ impl Connections {
 impl Connection {
     fn stop(&self, hub: &SharedHub) {
         *self.active.lock().unwrap() = false;
-        if self.provider == Provider::Da {
-            self.journal.lock().unwrap().clear(hub);
-        }
+        self.journal.lock().unwrap().clear(hub);
         hub.send(
             false,
             &json!({"t":"clearAlerts","service":self.provider.key()}).to_string(),
@@ -351,6 +356,8 @@ impl Connection {
 
     fn start(&mut self, hub: &SharedHub, auth: Credentials, reply: Option<Sender<Value>>) {
         self.stop(hub);
+        // У завершающегося сетевого потока остаётся только старый журнал.
+        self.journal = Arc::new(Mutex::new(history::History::new(self.provider)));
         self.active = Arc::new(Mutex::new(true));
         let active = self.active.clone();
         let hub = hub.clone();
@@ -404,7 +411,7 @@ mod tests {
             services: [Provider::Da, Provider::Twitch].map(|provider| Connection {
                 provider,
                 active: Arc::default(),
-                journal: Journal::default(),
+                journal: Arc::new(Mutex::new(history::History::new(provider))),
                 pending: None,
             }),
         };
@@ -426,7 +433,7 @@ mod tests {
             services: [Provider::Da, Provider::Twitch].map(|provider| Connection {
                 provider,
                 active: Arc::default(),
-                journal: Journal::default(),
+                journal: Arc::new(Mutex::new(history::History::new(provider))),
                 pending: Some(Pending {
                     state: "expected".into(),
                     started: Instant::now(),
