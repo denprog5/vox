@@ -101,6 +101,7 @@
     </div>
   </div>
 </div>
+<script src="/cat-voice.js"></script>
 <script>
 (() => {
   // Вся логика — в приложении Vox. Страница только рисует состояние, которое оно присылает.
@@ -145,7 +146,17 @@
     return chars.length <= n ? chars.join("") : chars.slice(0, n - 1).join("") + "…";
   };
 
-  let textTimer;
+  const catVoice = new CatVoice();
+  let textTimer, voicePlaying = false, timeUp = false;
+  function stopVoice() {
+    catVoice.stop();
+    voicePlaying = false;
+  }
+  function finishVoice(error) {
+    voicePlaying = false;
+    if (error && overlaySocket?.readyState === 1) overlaySocket.send("voiceBlocked");
+    if (timeUp) nextAlert();
+  }
   function showMessage(message, duration) {
     const body = speech.lastElementChild;
     const chars = Array.from(clean(message, 4096));
@@ -182,6 +193,8 @@
   function nextAlert() {
     clearTimeout(timer);
     clearTimeout(textTimer);
+    stopVoice();
+    timeUp = false;
     const event = queue.shift();
     currentService = event?.service;
     currentKind = event?.kind;
@@ -214,7 +227,14 @@
     reaction = cfg.event_reactions?.[event.kind] || "idle";
     render();
     if (overlaySocket?.readyState === 1) overlaySocket.send("presented");
-    timer = setTimeout(nextAlert, duration);
+    if (overlaySocket && event.voice && cfg.donation_voice && cfg.voice_volume > 0) {
+      voicePlaying = true;
+      catVoice.play(event.voice, cfg.voice_volume, finishVoice);
+    }
+    timer = setTimeout(() => {
+      timeUp = true;
+      if (!voicePlaying) nextAlert();
+    }, duration);
   }
 
   function render() {
@@ -271,12 +291,21 @@
         if (!reaction) nextAlert();
       }
       else if (d.t === "cfg") {
+        const hideMessage = cfg.donation_messages && !d.cfg.donation_messages;
         cfg = d.cfg;
+        catVoice.setVolume(cfg.voice_volume ?? 75);
+        if (!cfg.donation_voice || !cfg.voice_volume || hideMessage) {
+          stopVoice();
+          if (!cfg.donation_voice || !cfg.voice_volume) {
+            for (const event of queue) delete event.voice;
+          }
+        }
         if (!cfg.donation_messages) {
           clearTimeout(textTimer);
           speech.lastElementChild.textContent = "";
           for (const event of queue) delete event.message;
         }
+        if (timeUp && !voicePlaying) nextAlert();
         skin(cfg.noir);
         stage.classList.toggle("mirrored", !!cfg.mirror_cat);
         stage.classList.toggle("no-breath", !cfg.breathing);

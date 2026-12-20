@@ -137,6 +137,9 @@ pub struct Config {
     #[serde(default)]
     pub event_reactions_version: u8,
     pub donation_messages: bool,
+    pub donation_voice: bool,
+    pub voice_volume: u8,
+    pub voice_pitch: u8,
     /// Пароль obs-websocket; пусто — берётся из настроек OBS.
     pub obs_password: String,
     pub obs_port: u16,
@@ -195,6 +198,9 @@ impl Default for Config {
             .collect(),
             event_reactions_version: 1,
             donation_messages: false,
+            donation_voice: false,
+            voice_volume: 75,
+            voice_pitch: 50,
             obs_password: String::new(),
             obs_port: 0,
             hotkeys: true,

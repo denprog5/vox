@@ -7,6 +7,7 @@
   <link rel="icon" href="/logo.png">
   <link rel="stylesheet" href="/settings.css">
   <link rel="stylesheet" href="/noir.css">
+  <script defer src="/cat-voice.js"></script>
   <script defer src="/settings.js"></script>
 </head>
 <body>
@@ -134,12 +135,37 @@
           <button data-history="twitch" aria-pressed="false"><i data-icon="chat"></i>Twitch <span id="twitchCount">0</span></button>
         </div>
         <label class="setting broadcast">
-          <span>Показывать текст в эфире
-            <small class="offAir">В эфире только имя и сумма. Текст виден здесь.</small>
-            <small class="onAir">Кот покажет текст без модерации, в том числе при повторе.</small>
+          <span>Текст доната в эфире
+            <small class="offAir">В эфире только имя и сумма. Текст скрыт и не озвучивается.</small>
+            <small class="onAir">Сообщения зрителей появятся без модерации, в том числе при повторе.</small>
           </span>
           <input type="checkbox" id="donation_messages">
         </label>
+        <div id="voicePanel">
+          <label class="setting">Озвучивать донаты<input type="checkbox" id="donation_voice"></label>
+          <details id="voiceOptions">
+            <summary><i data-icon="loud"></i>Настроить голос кота</summary>
+            <label class="slider">Громкость<input type="range" id="voice_volume" min="0" max="100" step="1"><span class="val" id="voice_volumeV"></span></label>
+            <label class="slider">Высота голоса<input type="range" id="voice_pitch" min="0" max="100" step="1"><span class="val" id="voice_pitchV"></span></label>
+            <button type="button" class="wide" id="previewVoice"><i data-icon="play"></i><span>Послушать</span></button>
+            <p id="voiceStatus" role="status">Проба звучит в браузере. Если OBS захватывает звук компьютера, её услышат зрители.</p>
+          </details>
+          <details id="daVoiceOptions">
+            <summary><i data-icon="wave"></i>Голос DonationAlerts <span id="daVoiceBadge">Не подключён</span></summary>
+            <p id="daVoiceHelp">В DA открой «Виджеты → Оповещения» и скопируй ссылку для встраивания. Вставь её только здесь. Добавлять виджет в OBS не нужно.</p>
+            <div class="line" id="daVoiceForm">
+              <input id="daVoiceURL" type="password" maxlength="2048" placeholder="Ссылка на виджет DA" aria-label="Секретная ссылка на виджет оповещений DA" autocomplete="off" spellcheck="false">
+              <button id="linkVoice">Подключить</button>
+            </div>
+            <p id="daVoiceNote" role="status">Для начала войди через DonationAlerts.</p>
+            <p>Запусти бесплатный тест в DA, чтобы проверить связь. Чтобы проверить звук, повтори старый донат в DA, найди его номер в Vox и нажми «Повторить».</p>
+            <div class="line" id="daVoiceControls" hidden>
+              <button class="plain" id="resetStandard" hidden>Забыть обычный голос</button>
+              <button class="plain" id="unlinkVoice">Отключить звук DA</button>
+            </div>
+          </details>
+          <p id="voiceWarning" hidden></p>
+        </div>
         <p id="twitchInfo" hidden>При подключении Vox загружает до 100 последних фолловеров. Подписки и рейды появляются по мере получения.</p>
         <p id="historyState" role="status">Войди через DonationAlerts для загрузки истории.</p>
         <div id="historyTools" hidden>

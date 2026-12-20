@@ -407,7 +407,7 @@ impl Worker {
                     self.manual = None;
                     self.auto = None;
                     self.eat_until = now;
-                    self.hub.send(false, r#"{"t":"clearAlerts"}"#);
+                    self.hub.clear_alerts(None);
                 }
                 "eat" => self.eat_until = now + secs(self.cfg.eat_seconds),
                 _ => {

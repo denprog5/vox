@@ -38,6 +38,7 @@ static ASSETS: &[Asset] = &[
     asset!("/settings", "text/html; charset=utf-8", "settings.html"),
     asset!("/settings.css", "text/css; charset=utf-8", "settings.css"),
     asset!("/settings.js", "text/javascript; charset=utf-8", "settings.js"),
+    asset!("/cat-voice.js", "text/javascript; charset=utf-8", "cat-voice.js"),
     asset!("/noir.css", "text/css; charset=utf-8", "noir.css"),
     asset!("/img/noir-speech.webp", "image/webp", "img/noir-speech.webp"),
     asset!("/img/noir-paws.webp", "image/webp", "img/noir-paws.webp"),
@@ -122,12 +123,22 @@ fn handle(stream: TcpStream, hub: SharedHub, port: u16) {
         }
     }
     let mut out = stream;
-    if method != "GET" {
-        let _ = respond(&mut out, "405 Method Not Allowed", "text/plain", b"");
-        return;
-    }
     if !host_ok(&host, port) {
         let _ = respond(&mut out, "403 Forbidden", "text/plain", b"bad host");
+        return;
+    }
+    if method == "POST"
+        && let Some(ticket) = path.strip_prefix("/voice/")
+    {
+        if origin.is_none() || !origin_ok(origin.as_deref(), port) {
+            let _ = respond(&mut out, "403 Forbidden", "text/plain", b"bad origin");
+            return;
+        }
+        let _ = speak(&mut out, &hub, ticket, query);
+        return;
+    }
+    if method != "GET" {
+        let _ = respond(&mut out, "405 Method Not Allowed", "text/plain", b"");
         return;
     }
     if path == "/ws" {
@@ -158,9 +169,61 @@ fn handle(stream: TcpStream, hub: SharedHub, port: u16) {
     }
 }
 
+// Произвольный текст от браузера не принимаем. Одна реплика на все копии
+// источника OBS. Вторая копия получает 204 и не начинает воспроизведение.
+fn speak(out: &mut TcpStream, hub: &SharedHub, ticket: &str, query: &str) -> std::io::Result<()> {
+    use crate::cat_voice;
+    let settings = hub.last("cfg").unwrap_or_default();
+    let cfg = &settings["cfg"];
+    let sample = ticket == "sample";
+    let (text, pitch) = if sample {
+        (
+            cat_voice::SAMPLE.to_owned(),
+            query.parse::<u8>().unwrap_or(50),
+        )
+    } else {
+        if cfg["donation_voice"] != true {
+            return respond(out, "204 No Content", "audio/wav", b"");
+        }
+        let Some((text,donation)) = hub.voices.lock().unwrap().take(ticket) else {
+            return respond(out, "204 No Content", "audio/wav", b"");
+        };
+        if cfg["donation_messages"] == true && let Some(id) = donation {
+            crate::win::lower_current_thread();
+            if let Some((format,data)) = hub.da_voice.audio(hub,&id) {
+                return respond(out,"200 OK",format,&data);
+            }
+        }
+        (
+            text,
+            cfg["voice_pitch"].as_u64().unwrap_or(50).min(100) as u8,
+        )
+    };
+    crate::win::lower_current_thread();
+    match cat_voice::render(&text, pitch) {
+        Ok(wav) => respond(out, "200 OK", "audio/wav", &wav),
+        Err(note) => {
+            if !sample {
+                hub.send(
+                    true,
+                    &serde_json::json!({"t":"eventNote","text":note}).to_string(),
+                );
+            }
+            respond(
+                out,
+                "503 Service Unavailable",
+                "text/plain; charset=utf-8",
+                note.as_bytes(),
+            )
+        }
+    }
+}
+
 fn respond(out: &mut TcpStream, status: &str, mime: &str, body: &[u8]) -> std::io::Result<()> {
     let cache = if mime.starts_with("image/") {
         "max-age=86400"
+    } else if mime.starts_with("audio/") {
+        "no-store"
     } else {
         "no-cache"
     };
@@ -235,6 +298,9 @@ fn websocket(
             }
             0x1 if kind == Kind::Avatar && payload == b"presented" => {
                 hub.send(true,r#"{"t":"presented"}"#);
+            }
+            0x1 if kind == Kind::Avatar && payload == b"voiceBlocked" => {
+                hub.send(true,r#"{"t":"eventNote","text":"Не удалось воспроизвести голос. Проверьте разрешение на звук у источника Vox."}"#);
             }
             0x1 if kind == Kind::Avatar && payload == b"overflow" => {
                 hub.send(true,r#"{"t":"eventNote","text":"Очередь заполнена. Повторите донат из истории."}"#);

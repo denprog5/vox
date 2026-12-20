@@ -1,7 +1,9 @@
 //! OAuth в системном браузере. Отдельная сессия на каждый сервис.
 //! В конфиг и сообщения аватара не попадают ни токены, ни параметры входа.
+const WIDGET_SOCKET: &str = "wss://socket.donationalerts.com/socket.io/?EIO=3&transport=websocket";
 mod history;
 mod live;
+pub(crate) mod widget;
 use history::Journal;
 
 use std::ptr::{null, null_mut};
@@ -233,6 +235,11 @@ impl Connections {
         let p = conn.provider;
         let hub = &self.hub;
         match v["action"].as_str() {
+            Some("linkVoice" | "unlinkVoice" | "markStandard" | "resetStandard")
+                if p == Provider::Da =>
+            {
+                hub.da_voice.command(hub, v);
+            }
             Some("login") => {
                 if self.port != 7710 {
                     return p.status(
@@ -278,6 +285,9 @@ impl Connections {
             Some("logout") => {
                 conn.pending = None;
                 conn.stop(hub);
+                if p == Provider::Da {
+                    hub.da_voice.close(hub, true);
+                }
                 if let Err(e) = std::fs::remove_file(history::cache_path(p))
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -310,9 +320,15 @@ impl Connections {
                     );
                 }
             }
-            Some("replay") => {
+            Some(action @ ("replay" | "replayCat")) => {
                 let id = v["id"].as_str().unwrap_or_default();
-                if !conn.journal.lock().unwrap().replay(id, hub) {
+                let history = conn.journal.lock().unwrap();
+                let found = if action == "replayCat" {
+                    p == Provider::Da && history.replay_with(id, hub, true)
+                } else {
+                    history.replay(id, hub)
+                };
+                if !found {
                     hub.send(
                         true,
                         &json!({"t":"eventNote","text":"События уже нет в истории."}).to_string(),
@@ -348,10 +364,10 @@ impl Connection {
     fn stop(&self, hub: &SharedHub) {
         *self.active.lock().unwrap() = false;
         self.journal.lock().unwrap().clear(hub);
-        hub.send(
-            false,
-            &json!({"t":"clearAlerts","service":self.provider.key()}).to_string(),
-        );
+        if self.provider == Provider::Da {
+            hub.da_voice.close(hub, false);
+        }
+        hub.clear_alerts(Some(self.provider.key()));
     }
 
     fn start(&mut self, hub: &SharedHub, auth: Credentials, reply: Option<Sender<Value>>) {
@@ -362,6 +378,9 @@ impl Connection {
         let active = self.active.clone();
         let hub = hub.clone();
         let provider = self.provider;
+        if provider == Provider::Da {
+            hub.da_voice.begin(&hub, &auth.token);
+        }
         let journal = self.journal.clone();
         thread::spawn(move || live::run(provider, auth, hub, active, reply, journal));
     }

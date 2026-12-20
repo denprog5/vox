@@ -6,6 +6,7 @@
 mod alerts;
 mod asr;
 mod audio;
+mod cat_voice;
 mod config;
 mod counter;
 mod engine;

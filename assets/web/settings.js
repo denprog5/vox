@@ -182,8 +182,8 @@
   });
   function fill() {
     showSkin();
-    for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce"]) $("#" + id).value = cfg[id];
-    for (const id of ["listening", "hotkeys", "breathing", "blink", "mirror_cat", "donation_messages", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
+    for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce", "voice_volume", "voice_pitch"]) $("#" + id).value = cfg[id];
+    for (const id of ["listening", "hotkeys", "breathing", "blink", "mirror_cat", "donation_messages", "donation_voice", "autostart", "auto_update"]) $("#" + id).checked = !!cfg[id];
     $("#shout_sens").value = cfg.shout_sens;
     for (const k in EMO) {
       document.querySelector(`[data-on=${k}]`).checked = cfg.emotions[k].on;
@@ -205,6 +205,11 @@
     $("#mic_gain_dbV").textContent = "+" + cfg.mic_gain_db + " дБ";
     $("#talk_dbV").textContent = cfg.talk_db + " дБ"; $("#shout_dbV").textContent = cfg.shout_db + " дБ";
     $("#eat_secondsV").textContent = cfg.eat_seconds + " с";
+    $("#voice_volumeV").textContent = cfg.voice_volume + "%";
+    $("#voice_pitchV").textContent = cfg.voice_pitch + "%";
+    updateVoiceNote();
+    sampleVoice.setVolume(cfg.voice_volume);
+    $("#previewVoice").disabled = !cfg.voice_volume && !testingVoice;
     $("#bounceV").textContent = cfg.bounce + " px";
     $("#micMeter .t").style.left = pct(cfg.talk_db); $("#micMeter .s").style.left = pct(cfg.shout_db);
     for (const k in EMO) { const v = document.querySelector(`[data-sv=${k}]`); if (v) v.textContent = cfg.emotions[k].sens; }
@@ -214,7 +219,7 @@
   }
 
   // ---------- inputs
-  for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce"]) {
+  for (const id of ["mic_gain_db", "talk_db", "shout_db", "eat_seconds", "bounce", "voice_volume", "voice_pitch"]) {
     $("#" + id).addEventListener("input", (e) => {
       cfg[id] = +e.target.value;
       const patch = { [id]: cfg[id] };
@@ -222,7 +227,7 @@
       labels(); set(patch);
     });
   }
-  for (const id of ["listening", "hotkeys", "breathing", "blink", "mirror_cat", "donation_messages", "autostart", "auto_update"]) {
+  for (const id of ["listening", "hotkeys", "breathing", "blink", "mirror_cat", "donation_messages", "donation_voice", "autostart", "auto_update"]) {
     $("#" + id).addEventListener("change", (e) => { cfg[id] = e.target.checked; set({ [id]: cfg[id] }); controls(); });
   }
   document.querySelectorAll("[data-on]").forEach((el) => el.addEventListener("change", () => {
@@ -286,6 +291,7 @@
   });
   let overlays = 0;
   function showAlert(request) {
+    stopSample();
     tryOn(null);
     flush();
     $("#eventNote").textContent = overlays ? "Отправлено. Жду показа в оверлее…" : "Сейчас работает только предпросмотр. Проверь источник «Браузер» в OBS.";
@@ -326,7 +332,95 @@
   $("#reloadDonations").onclick = () => requestHistory("refresh");
   $("#olderDonations").onclick = () => requestHistory("older");
   $("#mirror_cat").addEventListener("change", () => { showSkin(); flush(); });
-  $("#donation_messages").addEventListener("change", flush);
+  $("#donation_messages").addEventListener("change", () => { updateVoiceNote(); flush(); });
+  $("#donation_voice").addEventListener("change", () => {
+    stopSample();
+    labels();
+    if (source === "da") for (const row of list.children) showVoiceInfo(row, row.dataset.id);
+    flush();
+  });
+  let daVoice = { clips:[] };
+  const voiceAction = (action, data = {}) => send({ c:"integration", service:"da", action, ...data });
+  function updateVoiceNote() {
+    const hint = $("#voiceWarning");
+    hint.hidden = !cfg?.donation_voice && !daVoice.linked;
+    hint.textContent = !cfg?.donation_voice || !cfg?.donation_messages
+      ? (daVoice.linked ? "Для дорожек DA включи текст в эфире и озвучку донатов." : "Кот произносит только имя и сумму.")
+      : daVoice.linked ? "Если голос неизвестен, приоритет у дорожки DA. Без неё донат читает кот."
+      : "Все текстовые донаты читает кот. Для голосов зрителей подключи звук DA.";
+  }
+  function showVoiceInfo(row, id) {
+    row.querySelector(".audioInfo")?.remove();
+    const clip = daVoice.clips.find(v => v.id === id);
+    if (!clip) return;
+    const info = document.createElement("div"), tag = document.createElement("small");
+    info.className = "audioInfo";
+    tag.textContent = clip.standard ? "Обычный голос → кот" : clip.known ? "Есть дорожка DA" : "Есть дорожка DA · голос не указан";
+    info.append(tag);
+    if (clip.known && !clip.standard) {
+      const button = document.createElement("button");
+      button.className = "plain";
+      button.textContent = "Считать этот голос обычным";
+      button.title = "Для этого голоса будет использоваться кот";
+      button.onclick = () => voiceAction("markStandard", {id});
+      info.append(button);
+    }
+    if (!clip.standard && cfg?.donation_voice) {
+      const button = document.createElement("button");
+      button.className = "plain";
+      button.textContent = "Повторить котом";
+      button.onclick = () => {
+        waitingReplay = true;
+        showAlert({action:"replayCat",service:"da",id});
+        $("#replayNote").textContent = $("#eventNote").textContent;
+      };
+      info.append(button);
+    }
+    row.append(info);
+  }
+  function widgetVoice(d) {
+    daVoice = d;
+    const badge = $("#daVoiceBadge");
+    badge.textContent = !d.linked ? "Не подключён" : d.online ? "Канал открыт" : "Подключение…";
+    badge.classList.toggle("ready", !!d.online);
+    if (d.linked || !d.loggedIn) $("#daVoiceURL").value = "";
+    $("#daVoiceForm").hidden = $("#daVoiceHelp").hidden = !!d.linked;
+    $("#linkVoice").disabled = !d.loggedIn;
+    $("#daVoiceControls").hidden = !d.linked;
+    $("#resetStandard").hidden = !d.standard;
+    $("#daVoiceNote").textContent = d.note || (d.loggedIn ? "Ссылка хранится на этом ПК под защитой Windows." : "Сначала войди через DonationAlerts.");
+    updateVoiceNote();
+    if (source === "da") for (const row of list.children) showVoiceInfo(row,row.dataset.id);
+  }
+  $("#linkVoice").onclick = () => {
+    const input = $("#daVoiceURL");
+    voiceAction("linkVoice", {url:input.value.trim()});
+    input.value = "";
+  };
+  $("#daVoiceURL").onkeydown = e => { if (e.key === "Enter") $("#linkVoice").click(); };
+  $("#unlinkVoice").onclick = () => voiceAction("unlinkVoice");
+  $("#resetStandard").onclick = () => voiceAction("resetStandard");
+  $("#daVoiceOptions").ontoggle = () => { $("#daVoiceURL").value = ""; };
+  const sampleVoice = new CatVoice(), sampleStatus = $("#voiceStatus");
+  const sampleHint = sampleStatus.textContent;
+  let testingVoice = false;
+  function stopSample(error) {
+    sampleVoice.stop();
+    testingVoice = false;
+    $("#previewVoice span").textContent = "Послушать";
+    $("#previewVoice").disabled = !cfg?.voice_volume;
+    sampleStatus.textContent = error || sampleHint;
+    sampleStatus.classList.toggle("warn", !!error);
+  }
+  $("#previewVoice").onclick = () => {
+    if (testingVoice) return stopSample();
+    testingVoice = true;
+    $("#previewVoice span").textContent = "Остановить";
+    sampleStatus.textContent = sampleHint;
+    sampleVoice.play("sample?" + cfg.voice_pitch, cfg.voice_volume, stopSample);
+  };
+  $("#voiceOptions").ontoggle = () => { if (!$("#voiceOptions").open) stopSample(); };
+  window.addEventListener("hashchange", () => stopSample());
 
   function chooseHistory(service) {
     journals[source].scroll = list.scrollTop;
@@ -336,7 +430,8 @@
     all("[data-history]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.history === service)));
     $("#reloadDonations span").textContent = twitch ? "Обновить фолловеров" : "Обновить";
     $("#twitchInfo").hidden = $("#twitchKind").hidden = !twitch;
-    $(".broadcast").hidden = $("#withText").hidden = twitch;
+    $(".broadcast").hidden = $("#voicePanel").hidden = $("#withText").hidden = twitch;
+    if (twitch) stopSample();
     search.value = view.query;
     search.placeholder = twitch ? "Поиск по нику" : "Поиск по донатам";
     search.title = twitch ? "Ник или тип события" : "Ник, текст, сумма или номер";
@@ -369,7 +464,7 @@
       row.querySelector("small").textContent = [Number.isFinite(time) && localTime.format(time), audience].filter(Boolean).join(" · ");
     } else {
       const date = (item.date || "").replace(/^(\d{4})-(\d{2})-(\d{2})[ T](\d\d:\d\d).*$/, "$3.$2.$1 · $4");
-      row.querySelector("small").textContent = [date, "№ " + item.id, !item.message && "Без текста"].filter(Boolean).join(" · ");
+      row.querySelector("small").textContent = [date, "№ " + item.id, item.recording ? "Голосовая запись" : !item.message && "Без текста"].filter(Boolean).join(" · ");
     }
     const replay = row.querySelector(".replay");
     replay.setAttribute("aria-label", "Повторить в эфире · " + name + " · " + label);
@@ -404,6 +499,7 @@
         row.append(expand);
       }
     }
+    if (source === "da") showVoiceInfo(row,item.id);
     return row;
   }
 
@@ -704,6 +800,7 @@
       $("#obsState").textContent = ok ? "OBS подключён" : d.status;
       $("#obsState").classList.toggle("ok", ok);
     }
+    else if (d.t === "widgetVoice") widgetVoice(d);
     else if (d.t === "donations") updateHistory("da", d);
     else if (d.t === "twitchHistory") updateHistory("twitch", d);
     else if (d.t === "overlays") {
@@ -784,6 +881,8 @@
     ws = new WebSocket(`ws://${location.host}/ws?settings`);
     ws.onmessage = m => onMsg(JSON.parse(m.data));
     ws.onclose = () => {
+      stopSample();
+      widgetVoice({clips:[]});
       $("main").inert = true;
       overlays = 0;
       for (const name of Object.keys(journals)) updateHistory(name, {items:[]});

@@ -42,6 +42,8 @@ pub enum Cmd {
 pub struct Hub {
     clients: Mutex<Vec<(u64, Kind, Sender<String>)>>,
     next_id: AtomicU64,
+    pub voices: Mutex<crate::cat_voice::Queue>,
+    pub da_voice: crate::alerts::widget::Bridge,
     settings_open: AtomicUsize,
     /// Последнее сообщение каждого типа — новые страницы получают их сразу при подключении.
     sticky: Mutex<BTreeMap<&'static str, String>>,
@@ -56,7 +58,11 @@ impl Hub {
         // Снимок и регистрация под одной блокировкой с публикацией.
         let sticky = self.sticky.lock().unwrap();
         for (key, msg) in sticky.iter() {
-            if matches!(*key, "donations" | "twitchHistory" | "da" | "twitch") && kind != Kind::Settings {
+            if matches!(
+                *key,
+                "donations" | "twitchHistory" | "widgetVoice" | "da" | "twitch"
+            ) && kind != Kind::Settings
+            {
                 continue;
             }
             let _ = tx.send(msg.clone());
@@ -118,8 +124,24 @@ impl Hub {
     /// и меню в трее — при их изменении будим главный поток.
     pub fn sticky(&self, key: &'static str, msg: String) {
         let mut sticky = self.sticky.lock().unwrap();
+        if key == "cfg"
+            && let Ok(v) = serde_json::from_str::<Value>(&msg)
+        {
+            let cfg = &v["cfg"];
+            if cfg["donation_voice"] != true || cfg["voice_volume"] == 0 {
+                self.voices.lock().unwrap().clear();
+            } else if cfg["donation_messages"] != true {
+                self.voices.lock().unwrap().hide_messages();
+            }
+        }
         let old = sticky.insert(key, msg.clone());
-        self.send(matches!(key, "donations" | "twitchHistory" | "da" | "twitch"), &msg);
+        self.send(
+            matches!(
+                key,
+                "donations" | "twitchHistory" | "widgetVoice" | "da" | "twitch"
+            ),
+            &msg,
+        );
         drop(sticky);
         if matches!(key, "obs" | "swears") && old.as_deref() != Some(msg.as_str()) {
             win::notify_main(win::EV_REFRESH);
@@ -129,21 +151,49 @@ impl Hub {
     // Текст доступен в настройках. В оверлей и предпросмотр отправляем его только с разрешения.
     pub fn alert(&self, mut event: Value) {
         let sticky = self.sticky.lock().unwrap();
+        let clients = self.clients.lock().unwrap();
+        let mut spoken = None;
         if event["kind"] == "donation" {
-            let enabled = sticky
+            let config = sticky
                 .get("cfg")
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .is_some_and(|v| v["cfg"]["donation_messages"] == true);
-            if !enabled {
-                event.as_object_mut().unwrap().remove("message");
+                .unwrap_or_default();
+            let cfg = &config["cfg"];
+            if cfg["donation_messages"] != true {
+                let fields = event.as_object_mut().unwrap();
+                fields.remove("message");
+                fields.remove("donationId");
+            }
+            if cfg["donation_voice"] == true
+                && cfg["voice_volume"] != 0
+                && event["recording"] != true
+                && clients.iter().any(|(_, kind, _)| *kind == Kind::Avatar)
+                && let Some(ticket) = self.voices.lock().unwrap().push(&event)
+            {
+                let mut live = event.clone();
+                live["voice"] = ticket.into();
+                spoken = Some(live.to_string());
             }
         }
         let msg = event.to_string();
-        for (_, kind, tx) in self.clients.lock().unwrap().iter() {
-            if matches!(kind, Kind::Avatar | Kind::Preview) {
-                let _ = tx.send(msg.clone());
-            }
+        for (_, kind, tx) in clients.iter() {
+            let out = match kind {
+                Kind::Avatar => spoken.as_ref().unwrap_or(&msg),
+                Kind::Preview => &msg,
+                Kind::Settings => continue,
+            };
+            let _ = tx.send(out.clone());
         }
+    }
+
+    pub fn clear_alerts(&self, service: Option<&str>) {
+        if service != Some("twitch") {
+            self.voices.lock().unwrap().clear();
+        }
+        self.send(
+            false,
+            &serde_json::json!({"t":"clearAlerts","service":service}).to_string(),
+        );
     }
 
     /// Последнее сообщение типа `key` (JSON).
@@ -185,6 +235,68 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [0, 1, 0]);
+    }
+
+    #[test]
+    fn speech_is_once_for_overlays_and_never_issued_for_recordings_or_twitch() {
+        let hub = Hub::default();
+        let (_, one) = hub.add(Kind::Avatar);
+        let (_, two) = hub.add(Kind::Avatar);
+        let (_, preview) = hub.add(Kind::Preview);
+        let cfg = |show: bool| {
+            hub.sticky(
+                "cfg",
+                json!({"t":"cfg","cfg":{
+                    "donation_messages":show, "donation_voice":true, "voice_volume":75
+                }})
+                .to_string(),
+            )
+        };
+        cfg(true);
+        let event = json!({"t":"alert","kind":"donation","message":"Секрет","donationId":"88","name":"Кот","amount":"100 RUB"});
+        hub.alert(event.clone());
+        let next = |rx: &Receiver<String>| -> Value {
+            let frame = rx.try_iter().last().unwrap();
+            serde_json::from_str(&frame).unwrap()
+        };
+        let alert = next(&one);
+        let ticket = alert["voice"].as_str().unwrap();
+        assert_eq!(next(&two)["voice"], ticket);
+        assert!(next(&preview).get("voice").is_none());
+        cfg(false);
+        let line = hub.voices.lock().unwrap().take(ticket).unwrap();
+        assert!(!line.0.contains("Секрет"));
+        assert!(line.1.is_none());
+        hub.alert(event.clone());
+        let hidden = next(&one);
+        assert!(hidden.get("donationId").is_none());
+        assert!(
+            hub.voices
+                .lock()
+                .unwrap()
+                .take(hidden["voice"].as_str().unwrap())
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(hub.voices.lock().unwrap().take(ticket).is_none());
+        for v in [
+            json!({"t":"alert","kind":"donation","recording":true}),
+            json!({"t":"alert","kind":"sub"}),
+        ] {
+            hub.alert(v);
+            assert!(next(&one).get("voice").is_none());
+        }
+        hub.alert(event);
+        let last = next(&one);
+        hub.clear_alerts(Some("da"));
+        assert!(
+            hub.voices
+                .lock()
+                .unwrap()
+                .take(last["voice"].as_str().unwrap())
+                .is_none()
+        );
     }
 
     #[test]

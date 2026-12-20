@@ -101,7 +101,7 @@ impl History {
             .iter()
             .map(|(id, event)| {
                 if self.provider == Provider::Da {
-                    json!({"id":id,"name":event["name"],"amount":event["amount"],"date":event["date"],"message":event["message"]})
+                    json!({"id":id,"name":event["name"],"amount":event["amount"],"date":event["date"],"message":event["message"],"recording":event["recording"]})
                 } else {
                     json!({"id":id,"name":event["name"],"kind":event["kind"],"date":event["date"],
                         "gift":event["gift"],"viewers":event["viewers"]})
@@ -147,7 +147,15 @@ impl History {
                 hub.alert(saved.clone());
                 changed = true;
             }
+            if event["recording"] == true && saved["recording"] != true {
+                saved["recording"] = true.into();
+                saved["message"] = "".into();
+                changed = true;
+            }
             for key in ["name", "date", "message"] {
+                if key == "message" && saved["recording"] == true {
+                    continue;
+                }
                 if saved[key].as_str().unwrap_or("").is_empty()
                     && event[key].as_str().is_some_and(|s| !s.is_empty())
                 {
@@ -161,6 +169,9 @@ impl History {
             return false;
         }
         event["service"] = self.provider.key().into();
+        if self.provider == Provider::Da {
+            event["donationId"] = id.clone().into();
+        }
         if show {
             hub.alert(event.clone());
         }
@@ -244,10 +255,17 @@ impl History {
     }
 
     pub fn replay(&self, id: &str, hub: &SharedHub) -> bool {
+        self.replay_with(id, hub, false)
+    }
+
+    pub fn replay_with(&self, id: &str, hub: &SharedHub, cat_only: bool) -> bool {
         let Some((_, event)) = self.rows.iter().find(|(key, _)| key == id) else {
             return false;
         };
         let mut alert = event.clone();
+        if self.provider == Provider::Da {
+            alert["donationId"] = if cat_only { Value::Null } else { id.into() };
+        }
         if let Some(fields) = alert.as_object_mut() {
             fields.remove("imported");
         }

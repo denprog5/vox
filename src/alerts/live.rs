@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(super) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 type Result<T> = std::result::Result<T, &'static str>;
 const ACCESS: &str = "Нет доступа. Подключитесь заново.";
 const OFFLINE: &str = "Нет связи. Повторяю подключение…";
@@ -509,14 +509,15 @@ impl Session {
     }
 }
 
-fn socket(url: &str) -> Result<Socket> {
+pub(super) fn socket(url: &str) -> Result<Socket> {
     let uri = url.parse::<tungstenite::http::Uri>().map_err(|_| INVALID)?;
     let host = uri.authority().ok_or(INVALID)?.as_str();
     if uri.scheme_str() != Some("wss")
-        || !matches!(
-            host,
-            "centrifugo.donationalerts.com" | "eventsub.wss.twitch.tv"
-        )
+        || (url != super::WIDGET_SOCKET
+            && !matches!(
+                host,
+                "centrifugo.donationalerts.com" | "eventsub.wss.twitch.tv"
+            ))
     {
         return Err(INVALID);
     }
@@ -536,7 +537,7 @@ fn socket(url: &str) -> Result<Socket> {
     Ok(ws)
 }
 
-fn read(ws: &mut Socket) -> Result<Option<String>> {
+pub(super) fn read(ws: &mut Socket) -> Result<Option<String>> {
     match ws.read() {
         Ok(Message::Text(t)) => Ok(Some(t.to_string())),
         Ok(Message::Pong(_)) => Ok(Some(String::new())),
@@ -627,6 +628,7 @@ pub(super) fn donation(d: &Value) -> Option<(String, Value)> {
     Some((
         id,
         json!({"t":"alert","kind":"donation","name":d["username"].as_str().unwrap_or(""),
+        "recording":message_type.eq_ignore_ascii_case("audio"),
         "date":d["created_at"].as_str().unwrap_or(""),"amount":format!("{amount} {currency}"),"message":message.chars().take(4096).collect::<String>()}),
     ))
 }
@@ -705,6 +707,28 @@ mod tests {
             println!("{url}: OK");
             let _ = ws.close(None);
         }
+    }
+
+    #[test]
+    #[ignore = "Публичное приветствие виджета DA, без авторизации"]
+    fn public_widget_handshake() {
+        let mut ws = socket(super::super::WIDGET_SOCKET).unwrap();
+        let start = Instant::now();
+        let mut opened = false;
+        while start.elapsed().as_secs() < 12 {
+            let Some(frame) = read(&mut ws).unwrap() else {
+                continue;
+            };
+            if let Some(text) = frame.strip_prefix('0') {
+                let info: Value = serde_json::from_str(text).unwrap();
+                opened = info["pingInterval"].as_u64().is_some();
+            } else if frame == "40" && opened {
+                println!("DA widget: Engine.IO open and Socket.IO ready");
+                let _ = ws.close(None);
+                return;
+            }
+        }
+        panic!("Нет подтверждения Socket.IO");
     }
 
     #[test]
@@ -829,6 +853,7 @@ mod tests {
         assert_eq!(donation(&d).unwrap().1["message"], "");
         d["message"] = "audio file".into();
         d["message_type"] = "audio".into();
+        assert_eq!(donation(&d).unwrap().1["recording"], true);
         assert_eq!(donation(&d).unwrap().1["message"], "");
         d["name"] = "other".into();
         assert!(donation(&d).is_none());
