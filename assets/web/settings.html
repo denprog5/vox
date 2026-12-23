@@ -151,17 +151,17 @@
             <p id="voiceStatus" role="status">Проба звучит в браузере. Если OBS захватывает звук компьютера, её услышат зрители.</p>
           </details>
           <details id="daVoiceOptions">
-            <summary><i data-icon="wave"></i>Голос DonationAlerts <span id="daVoiceBadge">Не подключён</span></summary>
-            <p id="daVoiceHelp">В DA открой «Виджеты → Оповещения» и скопируй ссылку для встраивания. Вставь её только здесь. Добавлять виджет в OBS не нужно.</p>
+            <summary><i data-icon="wave"></i>Ссылка оповещений DA <span id="daVoiceBadge">Не подключён</span></summary>
+            <p id="daVoiceHelp">В DA открой «Виджеты → Оповещения» и скопируй ссылку для встраивания. Вставь её только здесь. По ней Vox получает голос DA и донаты, даже если вход DonationAlerts не выполнен или не отвечает. Добавлять виджет в OBS не нужно.</p>
             <div class="line" id="daVoiceForm">
               <input id="daVoiceURL" type="password" maxlength="2048" placeholder="Ссылка на виджет DA" aria-label="Секретная ссылка на виджет оповещений DA" autocomplete="off" spellcheck="false">
               <button id="linkVoice">Подключить</button>
             </div>
-            <p id="daVoiceNote" role="status">Для начала войди через DonationAlerts.</p>
+            <p id="daVoiceNote" role="status">Ссылка работает и без входа через DonationAlerts.</p>
             <p>Запусти бесплатный тест в DA, чтобы проверить связь. Чтобы проверить звук, повтори старый донат в DA, найди его номер в Vox и нажми «Повторить».</p>
             <div class="line" id="daVoiceControls" hidden>
               <button class="plain" id="resetStandard" hidden>Забыть обычный голос</button>
-              <button class="plain" id="unlinkVoice">Отключить звук DA</button>
+              <button class="plain" id="unlinkVoice">Отключить ссылку DA</button>
             </div>
           </details>
           <p id="voiceWarning" hidden></p>

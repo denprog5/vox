@@ -36,7 +36,7 @@ impl State {
 
     fn save(&self) {
         if let Ok(s) = serde_json::to_string(self) {
-            let _ = write_atomic(&Self::path(), s.as_bytes());
+            let _ = write_durable(&Self::path(), s.as_bytes());
         }
     }
 }
@@ -160,11 +160,26 @@ impl Counter {
 /// Запись через временный файл: OBS никогда не увидит половину числа. OBS может держать
 /// файл открытым — тогда пробуем ещё пару раз.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write(path, data, false)
+}
+
+/// То же для своих данных: дожидаемся записи на диск, чтобы отключение питания
+/// не оставило вместо настроек или счёта пустой файл.
+pub fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write(path, data, true)
+}
+
+fn write(path: &Path, data: &[u8], durable: bool) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, data)?;
+    if durable {
+        file.sync_all()?;
+    }
+    drop(file);
     for _ in 0..3 {
         if std::fs::rename(&tmp, path).is_ok() {
             return Ok(());

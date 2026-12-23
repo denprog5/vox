@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub(super) type Journal = Arc<Mutex<History>>;
 type Rows = VecDeque<(String, Value)>;
 const LIMIT: usize = 240;
+const WIDGET: &str = "ссылка оповещений";
 
 pub(super) fn cache_path(provider: Provider) -> PathBuf {
     config::app_dir().join(match provider {
@@ -44,6 +45,12 @@ pub(super) struct History {
     rows: Rows,
     seen: VecDeque<String>,
     initial_id: Option<u64>,
+    /// Последний донат, известный ещё до этого запуска.
+    cached_id: u64,
+    opened: Option<Instant>,
+    /// Время сервера в момент подключения. Донаты позже него — новые, даже если
+    /// историю удалось получить не сразу.
+    since: Option<u64>,
     pub refresh: bool,
     pub older: bool,
     pub loading: bool,
@@ -68,10 +75,23 @@ impl History {
             owner: Sha256::digest(token.as_bytes()).into(),
         };
         if let Some(rows) = cache.load() {
+            self.cached_id = rows.iter().filter_map(|(id, _)| id.parse().ok()).max().unwrap_or(0);
             self.rows = rows;
             self.publish(hub);
         }
+        self.opened = Some(Instant::now());
         self.cache = Some(cache);
+    }
+
+    pub fn server_time(&mut self, now: Option<u64>) {
+        if let (None, Some(now), Some(opened)) = (self.since, now, self.opened) {
+            self.since = Some(now.saturating_sub(opened.elapsed().as_secs()));
+        }
+    }
+
+    fn is_fresh(&self, event: &Value) -> bool {
+        self.since
+            .is_some_and(|since| event["at"].as_u64().is_some_and(|at| at >= since))
     }
 
     pub fn clear(&mut self, hub: &SharedHub) {
@@ -133,7 +153,14 @@ impl History {
         self.publish(hub);
     }
 
-    fn remember(&mut self, id: String, mut event: Value, show: bool, hub: &SharedHub) -> bool {
+    fn remember(
+        &mut self,
+        id: String,
+        mut event: Value,
+        show: bool,
+        source: &str,
+        hub: &SharedHub,
+    ) -> bool {
         // Второй источник может дополнить неполное событие. Повторно его не показываем.
         if let Some((_, saved)) = self.rows.iter_mut().find(|(key, _)| key == &id) {
             let mut changed = false;
@@ -144,7 +171,8 @@ impl History {
                     .and_then(|e| e.remove("imported"))
                     .is_some()
             {
-                hub.alert(saved.clone());
+                let overlays = hub.deliver(saved.clone());
+                log(&format!("{id} · {source} · показ, оверлеев {overlays}"));
                 changed = true;
             }
             if event["recording"] == true && saved["recording"] != true {
@@ -173,7 +201,10 @@ impl History {
             event["donationId"] = id.clone().into();
         }
         if show {
-            hub.alert(event.clone());
+            let overlays = hub.deliver(event.clone());
+            log(&format!("{id} · {source} · показ, оверлеев {overlays}"));
+        } else if source == WIDGET {
+            log(&format!("{id} · {source} · только в историю"));
         }
         self.seen.push_back(id.clone());
         if self.seen.len() > 512 {
@@ -184,17 +215,38 @@ impl History {
     }
 
     pub fn live(&mut self, id: String, event: Value, hub: &SharedHub) {
-        if self.remember(id, event, true, hub) {
+        if self.remember(id, event, true, "прямой канал", hub) {
             self.rows.truncate(LIMIT);
             self.changed(hub);
         }
+    }
+
+    /// Донат из канала оповещений DA. Он приходит и тогда, когда вход или API не работают.
+    /// Старый донат, который повторили в кабинете DA, попадает в историю, но не в эфир.
+    pub fn widget(&mut self, id: String, event: Value, repeated: bool, hub: &SharedHub) {
+        let number = id.parse::<u64>().unwrap_or_default();
+        let new = match self.initial_id {
+            Some(first) => number > first,
+            None => number > self.cached_id && (!repeated || self.is_fresh(&event)),
+        };
+        if self.remember(id, event, new, WIDGET, hub) {
+            self.sort_by_id();
+            self.changed(hub);
+        }
+    }
+
+    fn sort_by_id(&mut self) {
+        self.rows
+            .make_contiguous()
+            .sort_by_key(|(id, _)| std::cmp::Reverse(id.parse::<u64>().unwrap_or_default()));
+        self.rows.truncate(LIMIT);
     }
 
     pub fn followers(&mut self, batch: Vec<(String, Value)>, hub: &SharedHub) {
         let mut changed = false;
         for (id, mut event) in batch {
             event["imported"] = true.into();
-            changed |= self.remember(id, event, false, hub);
+            changed |= self.remember(id, event, false, "импорт", hub);
         }
         self.note.clear();
         if changed {
@@ -229,8 +281,15 @@ impl History {
         });
         let mut changed = false;
         for (id, event) in batch {
-            let new = page == 1 && !first && id.parse::<u64>().is_ok_and(|number| number > initial);
-            changed |= self.remember(id, event, new, hub);
+            let number = id.parse::<u64>().unwrap_or_default();
+            // Первый снимок не выводим, кроме донатов, пришедших уже после подключения.
+            let new = page == 1
+                && if first {
+                    number > self.cached_id && self.is_fresh(&event)
+                } else {
+                    number > initial
+                };
+            changed |= self.remember(id, event, new, "история", hub);
         }
         let notify = self.refresh
             || first
@@ -242,10 +301,7 @@ impl History {
         }
         self.note.clear();
         if changed {
-            self.rows
-                .make_contiguous()
-                .sort_by_key(|(id, _)| std::cmp::Reverse(id.parse::<u64>().unwrap_or_default()));
-            self.rows.truncate(LIMIT);
+            self.sort_by_id();
             self.changed(hub);
         } else if self.unsaved {
             self.changed(hub);
@@ -333,6 +389,55 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn widget_shows_new_donations_without_api_and_never_twice() {
+        let hub = SharedHub::default();
+        let (_, rx) = hub.add(Kind::Avatar);
+        let mut history = History { cached_id: 100, ..History::default() };
+        let send = |history: &mut History, id, repeated| {
+            let (id, event) = donation(id);
+            history.widget(id, event, repeated, &hub);
+            rx.try_iter().count()
+        };
+        // API недоступен: новый донат в эфир, старый повтор из кабинета DA — нет.
+        assert_eq!(send(&mut history, 105, false), 1);
+        assert_eq!(send(&mut history, 105, false), 0);
+        assert_eq!(send(&mut history, 104, true), 0);
+        assert_eq!(send(&mut history, 99, false), 0);
+        // API вернулся: тот же донат из истории и прямого канала не повторяем.
+        history.sync(vec![donation(105), donation(99)], 1, &Value::Null, &hub);
+        let (id, event) = donation(105);
+        history.live(id, event, &hub);
+        assert_eq!(send(&mut history, 98, false), 0);
+        assert_eq!(send(&mut history, 106, true), 1);
+        history.sync(vec![donation(106), donation(105)], 1, &Value::Null, &hub);
+        assert_eq!(send(&mut history, 106, false), 0);
+        let ids: Vec<_> = history.rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["106", "105", "104", "99", "98"]);
+    }
+
+    #[test]
+    fn first_snapshot_shows_only_donations_made_after_connecting() {
+        let hub = SharedHub::default();
+        let (_, rx) = hub.add(Kind::Avatar);
+        let mut history = History {
+            opened: Some(Instant::now()),
+            ..History::default()
+        };
+        history.server_time(None);
+        history.server_time(Some(5000));
+        history.server_time(Some(9000));
+        assert_eq!(history.since, Some(5000));
+        let at = |id, at: u64| {
+            let (id, mut event) = donation(id);
+            event["at"] = at.into();
+            (id, event)
+        };
+        history.sync(vec![at(12, 5003), at(11, 4999), donation(10)], 1, &Value::Null, &hub);
+        assert!(rx.try_recv().unwrap().contains("12 RUB"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

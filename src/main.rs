@@ -32,7 +32,7 @@ use tray_icon::menu::{
 };
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage, WM_HOTKEY, WM_TIMER,
 };
 
 use config::{Config, ResetMode};
@@ -159,6 +159,8 @@ struct App {
     capture: Option<audio::Capture>,
     capture_note: Option<String>,
     capture_suspended: bool,
+    /// Таймер, который ждёт возвращения микрофона.
+    mic_timer: usize,
     last_auto_restart: Option<Instant>,
     server_error: Option<String>,
     hotkeys_on: bool,
@@ -168,6 +170,7 @@ struct App {
     menus: Menus,
     shown_icon: Option<icon::Kind>,
     shown_status: String,
+    shown_tip: String,
 }
 
 fn main() {
@@ -234,6 +237,7 @@ fn main() {
         capture: None,
         capture_note: None,
         capture_suspended: false,
+        mic_timer: 0,
         last_auto_restart: None,
         server_error,
         hotkeys_on: false,
@@ -243,6 +247,7 @@ fn main() {
         menus,
         shown_icon: Some(icon::Kind::Busy),
         shown_status: String::new(),
+        shown_tip: String::new(),
     };
     app.sync_hotkeys();
     app.publish_cfg();
@@ -273,6 +278,10 @@ fn main() {
             }
         }
         let mut changed = false;
+        if msg.message == WM_TIMER && msg.hwnd.is_null() && msg.wParam == app.mic_timer {
+            app.retry_mic();
+            changed = true;
+        }
         let pending = win::take_pending();
         if pending & win::EV_STREAM_ERROR != 0 {
             app.on_stream_error();
@@ -478,7 +487,11 @@ impl App {
             Cmd::Emotion(e) => self.engine.send(Ctrl::Manual(e)),
             Cmd::Train(e) => self.engine.send(Ctrl::Train(e)),
             Cmd::Untrain(e) => self.engine.send(Ctrl::Untrain(e)),
-            Cmd::RefreshMics => self.publish_mics(),
+            Cmd::RefreshMics => {
+                self.capture_suspended = false;
+                self.return_to_chosen_mic();
+                self.publish_mics();
+            }
             Cmd::SwearReset => self.engine.send(Ctrl::SwearReset),
             Cmd::UpdateCheck => self.updater.check_now(),
             Cmd::UpdateInstall => self.updater.install_found(),
@@ -501,7 +514,8 @@ impl App {
         if !config::safe_output_file(&new.swears.output_file) {
             new.swears.output_file = self.cfg.swears.output_file.clone();
         }
-        let device_changed = new.device != self.cfg.device;
+        // Повторный выбор того же микрофона тоже перезапускает запись.
+        let device_changed = patch.get("device").is_some();
         let listening_changed = new.listening != self.cfg.listening;
         self.cfg = new;
         self.cfg.save();
@@ -565,9 +579,40 @@ impl App {
             .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
         if recently {
             self.capture_suspended = true;
-            self.capture_note = Some("Микрофон пропал — выберите его в настройках".into());
+            self.capture_note = Some("Микрофон пропал, жду его возвращения".into());
         } else {
             self.last_auto_restart = Some(Instant::now());
+        }
+    }
+
+    /// Микрофона нет или вместо выбранного работает запасной: проверяем раз в 5 секунд.
+    fn watch_mic(&mut self) {
+        let fallback = self
+            .capture
+            .as_ref()
+            .is_some_and(|c| self.cfg.device.as_ref().is_some_and(|want| *want != c.device_name));
+        let need = self.cfg.listening && (self.capture.is_none() || fallback);
+        unsafe {
+            if need && self.mic_timer == 0 {
+                self.mic_timer = SetTimer(std::ptr::null_mut(), 0, 5000, None);
+            } else if !need && self.mic_timer != 0 {
+                KillTimer(std::ptr::null_mut(), self.mic_timer);
+                self.mic_timer = 0;
+            }
+        }
+    }
+
+    fn retry_mic(&mut self) {
+        self.capture_suspended = false;
+        self.return_to_chosen_mic();
+    }
+
+    fn return_to_chosen_mic(&mut self) {
+        if let (Some(capture), Some(want)) = (&self.capture, &self.cfg.device)
+            && capture.device_name != *want
+            && audio::input_device_names().contains(want)
+        {
+            self.stop_capture();
         }
     }
 
@@ -605,6 +650,7 @@ impl App {
 
     fn update(&mut self) {
         self.sync_capture();
+        self.watch_mic();
         let model = self.model.lock().unwrap().clone();
         self.sync_menu();
         let m = &self.menus;
@@ -629,10 +675,15 @@ impl App {
             let _ = self.tray.set_icon(Some(icon::make(kind)));
             self.shown_icon = Some(kind);
         }
+        let mut tip = format!("{} — {}", win::APP_NAME, shorten(&text, 70));
+        if self.donations_down() {
+            tip.push_str("\nDonationAlerts: нет связи");
+        }
+        if tip != self.shown_tip {
+            let _ = self.tray.set_tooltip(Some(&tip));
+            self.shown_tip = tip;
+        }
         if text != self.shown_status {
-            let _ = self
-                .tray
-                .set_tooltip(Some(format!("{} — {}", win::APP_NAME, shorten(&text, 90))));
             let ok = kind == icon::Kind::Listening;
             self.hub.sticky(
                 "status",
@@ -644,6 +695,15 @@ impl App {
 }
 
 impl App {
+    /// DonationAlerts подключён, но вход не работает или единственная ссылка не на связи.
+    fn donations_down(&self) -> bool {
+        let da = self.hub.last("da").unwrap_or_default();
+        let link = self.hub.last("widgetVoice").unwrap_or_default();
+        let login_lost = da["canLogout"] == true && da["text"] != "Подключаюсь…";
+        let link_lost = link["linked"] == true && link["online"] != true;
+        da["ok"] != true && (login_lost || link_lost)
+    }
+
     /// Галочки и строки состояния в меню трея — по настройкам и последним данным.
     fn sync_menu(&mut self) {
         let obs = self.hub.last("obs");
@@ -669,6 +729,11 @@ impl App {
             None => "OBS: подключаюсь…".into(),
         };
         m.obs.set_text(shorten(&obs_text, 60));
+        m.events.set_text(if self.donations_down() {
+            "События стрима — проверьте DonationAlerts"
+        } else {
+            "События стрима"
+        });
         let count = self.hub.last("swears").and_then(|v| v["count"].as_u64()).unwrap_or(0);
         m.swears.set_text(if cfg.swears.on {
             format!("Маты: {count}")

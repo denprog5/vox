@@ -242,7 +242,7 @@ impl Config {
 
     /// `(config, ошибка, это_первый_запуск)`.
     pub fn load() -> (Config, Option<String>, bool) {
-        let (mut c, err, first) = Self::load_file();
+        let (mut c, err, first) = Self::load_file(&Self::path());
         // Первый запуск со счётчиком мата: переносим настройки и счёт из Солонки.
         if err.is_none() && c.swears_new {
             c.swears_new = false;
@@ -264,16 +264,24 @@ impl Config {
         (c, err, first)
     }
 
-    fn load_file() -> (Config, Option<String>, bool) {
-        let path = Self::path();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            let c = Config {
-                swears_new: true,
-                ..Config::default()
-            };
-            return (c, None, true);
+    fn load_file(path: &std::path::Path) -> (Config, Option<String>, bool) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let c = Config {
+                    swears_new: true,
+                    ..Config::default()
+                };
+                return (c, None, true);
+            }
+            Err(e) => return Self::unreadable(path, &e.to_string()),
         };
-        match serde_json::from_str::<Config>(&text) {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Self::unreadable(path, "сохраните файл в кодировке UTF-8");
+        };
+        // Блокнот может добавить в начало файла метку кодировки.
+        let text = text.trim_start_matches('\u{feff}');
+        match serde_json::from_str::<Config>(text) {
             Ok(mut c) => {
                 c.swears_new = !text.contains("\"swears\"");
                 // новые эмоции, которых не было в старом файле
@@ -287,22 +295,29 @@ impl Config {
                 }
                 (c, None, false)
             }
-            Err(e) => (
-                Config::default(),
-                Some(format!("Ошибка в {}: {e}", path.display())),
-                false,
-            ),
+            Err(e) => Self::unreadable(path, &e.to_string()),
         }
     }
 
+    /// Файл есть, но прочитать его не вышло. Сохраняем копию: первое же изменение
+    /// настроек перезапишет оригинал.
+    fn unreadable(path: &std::path::Path, reason: &str) -> (Config, Option<String>, bool) {
+        let copy = path.with_file_name("config.bad.json");
+        let saved = if std::fs::copy(path, &copy).is_ok() {
+            format!("\n\nПрежний файл сохранён: {}", copy.display())
+        } else {
+            String::new()
+        };
+        (
+            Config::default(),
+            Some(format!("Ошибка в {}: {reason}{saved}", path.display())),
+            false,
+        )
+    }
+
     pub fn save(&self) {
-        let path = Self::path();
-        let _ = std::fs::create_dir_all(app_dir());
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = crate::counter::write_durable(&Self::path(), text.as_bytes());
         }
     }
 
@@ -408,6 +423,25 @@ fn avatar_choice_persists_and_old_configs_get_noir() {
 mod output_file_tests {
     use super::safe_output_file as ok;
     use std::path::Path;
+
+    #[test]
+    fn damaged_config_is_kept_and_never_taken_for_a_first_run() {
+        let dir = std::env::temp_dir().join(format!("vox-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert!(super::Config::load_file(&path).2);
+        std::fs::write(&path, "\u{feff}{\"port\":8123}").unwrap();
+        let (cfg, error, first) = super::Config::load_file(&path);
+        assert_eq!((cfg.port, error, first), (8123, None, false));
+        // ANSI вместо UTF-8 и опечатка в JSON.
+        for bad in [&b"{\"words\":\"\xcf\xf0\"}"[..], &b"{\"port\":8123,}"[..]] {
+            std::fs::write(&path, bad).unwrap();
+            let (_, error, first) = super::Config::load_file(&path);
+            assert!(error.unwrap().contains("config.bad.json") && !first);
+            assert_eq!(std::fs::read(dir.join("config.bad.json")).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn output_file_only_local_txt() {

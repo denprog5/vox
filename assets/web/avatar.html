@@ -226,7 +226,8 @@
     if (event.kind === "donation" && cfg.donation_messages && event.message) showMessage(event.message, duration);
     reaction = cfg.event_reactions?.[event.kind] || "idle";
     render();
-    if (overlaySocket?.readyState === 1) overlaySocket.send("presented");
+    // По номеру Vox узнаёт, что донат показан и возвращать его уже не нужно.
+    if (overlaySocket?.readyState === 1) overlaySocket.send(event.seq ? "presented:" + event.seq : "presented");
     if (overlaySocket && event.voice && cfg.donation_voice && cfg.voice_volume > 0) {
       voicePlaying = true;
       catVoice.play(event.voice, cfg.voice_volume, finishVoice);
@@ -274,7 +275,7 @@
   let overlaySocket;
   function connect() {
     const preview = window.self !== window.top && location.search === "?preview";
-    const ws = new WebSocket(`ws://${location.host}/ws${preview ? "?preview" : ""}`);
+    const ws = new WebSocket(`ws://${location.host}/ws${preview ? "?preview" : window.obsstudio ? "?obs" : ""}`);
     if (!preview) overlaySocket = ws;
     ws.onmessage = (m) => {
       const d = JSON.parse(m.data);
@@ -286,8 +287,10 @@
         if (!d.service || currentService === d.service) nextAlert();
       }
       else if (d.t === "alert") {
-        if (queue.length < 20) queue.push(d);
-        else if (!preview && ws.readyState === 1) ws.send("overflow");
+        // Донаты идут раньше фолловов и подписок и при переполнении вытесняют их.
+        const place = d.kind === "donation" ? queue.filter(e => e.kind === "donation").length : queue.length;
+        queue.splice(place, 0, d);
+        if (queue.length > 20 && queue.pop().kind === "donation" && !preview && ws.readyState === 1) ws.send("overflow");
         if (!reaction) nextAlert();
       }
       else if (d.t === "cfg") {

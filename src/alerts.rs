@@ -72,12 +72,33 @@ impl Provider {
 
     fn status(self, hub: &SharedHub, text: &str, can_logout: bool, ok: bool) {
         let key = self.key();
+        if hub.last(key).is_none_or(|last| last["text"] != text) {
+            log(&format!("{key} · {text}"));
+        }
         hub.sticky(
             key,
             json!({"t":"integration","service":key,"text":text,"ok":ok,
                 "canLogout":can_logout || self.path().exists()})
             .to_string(),
         );
+    }
+}
+
+/// Журнал для разбора пропущенных событий: связь, номер события, источник и число
+/// оверлеев. Без ников зрителей, сумм, текста и ключей.
+fn log(line: &str) {
+    use std::io::Write;
+    static FILE: Mutex<()> = Mutex::new(());
+    if cfg!(test) {
+        return;
+    }
+    let _guard = FILE.lock().unwrap();
+    let path = config::app_dir().join("events.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::rename(&path, path.with_extension("old.log"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{} · {line}", win::local_time());
     }
 }
 
@@ -174,6 +195,9 @@ impl Connections {
                         false,
                     );
                 }
+            }
+            if !*connection.active.lock().unwrap() {
+                connection.link_only(&hub);
             }
             connection
         });
@@ -300,6 +324,7 @@ impl Connections {
                     _ => "Отключено",
                 };
                 p.status(hub, text, false, false);
+                conn.link_only(hub);
             }
             Some(action @ ("refresh" | "older")) if action == "refresh" || p == Provider::Da => {
                 if *conn.active.lock().unwrap() {
@@ -363,11 +388,23 @@ impl Connections {
 impl Connection {
     fn stop(&self, hub: &SharedHub) {
         *self.active.lock().unwrap() = false;
-        self.journal.lock().unwrap().clear(hub);
+        // Сначала закрываем канал оповещений, чтобы он не дописал донат в очищенный журнал.
         if self.provider == Provider::Da {
             hub.da_voice.close(hub, false);
         }
+        self.journal.lock().unwrap().clear(hub);
         hub.clear_alerts(Some(self.provider.key()));
+    }
+
+    /// Без входа донаты принимаем по ссылке оповещений DA, если её подключили.
+    fn link_only(&self, hub: &SharedHub) {
+        if self.provider == Provider::Da {
+            self.journal
+                .lock()
+                .unwrap()
+                .open(hub, history::cache_path(self.provider), "");
+            hub.da_voice.begin(hub, None, self.journal.clone());
+        }
     }
 
     fn start(&mut self, hub: &SharedHub, auth: Credentials, reply: Option<Sender<Value>>) {
@@ -378,10 +415,11 @@ impl Connection {
         let active = self.active.clone();
         let hub = hub.clone();
         let provider = self.provider;
-        if provider == Provider::Da {
-            hub.da_voice.begin(&hub, &auth.token);
-        }
         let journal = self.journal.clone();
+        if provider == Provider::Da {
+            journal.lock().unwrap().open(&hub, history::cache_path(provider), &auth.token);
+            hub.da_voice.begin(&hub, Some(&auth.token), journal.clone());
+        }
         thread::spawn(move || live::run(provider, auth, hub, active, reply, journal));
     }
 }

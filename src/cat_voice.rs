@@ -63,7 +63,8 @@ impl Queue {
             &name
         };
         let amount = amount(event["amount"].as_str().unwrap_or(""));
-        if self.0.len() >= 24 {
+        // Не меньше очереди доната в оверлее, иначе без голоса останется ближайший показ.
+        if self.0.len() >= 64 {
             self.0.pop_front();
         }
         self.0.push_back(Line {
@@ -160,7 +161,7 @@ impl Drop for Apartment {
 type Audio = Result<Vec<u8>, &'static str>;
 type Job = (String, u8, std::sync::mpsc::Sender<Audio>);
 
-pub fn render(text: &str, pitch: u8) -> Audio {
+pub fn render(text: &str, pitch: u8, deadline: Instant) -> Audio {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
     // Канал без буфера. Если рабочий поток уже завершил ожидание, try_send
@@ -168,18 +169,31 @@ pub fn render(text: &str, pitch: u8) -> Audio {
     static WORKER: Mutex<Option<mpsc::SyncSender<Job>>> = Mutex::new(None);
     let (reply, result) = mpsc::channel();
     let mut job = (text.to_owned(), pitch, reply);
+    let wait = |result: mpsc::Receiver<Audio>| {
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Err(FAILED))
+    };
     let mut worker = WORKER.lock().unwrap();
-    if let Some(tx) = worker.as_ref() {
+    while let Some(tx) = worker.as_ref() {
         match tx.try_send(job) {
             Ok(()) => {
                 drop(worker);
-                return result
-                    .recv_timeout(Duration::from_secs(4))
-                    .unwrap_or(Err(FAILED));
+                return wait(result);
             }
-            Err(mpsc::TrySendError::Disconnected(line)) => job = line,
-            Err(mpsc::TrySendError::Full(_)) => {
-                return Err("Голос занят. Повторите через секунду.");
+            Err(mpsc::TrySendError::Disconnected(line)) => {
+                job = line;
+                break;
+            }
+            // Готовится другая реплика. Ждём свою очередь, а не молчим.
+            Err(mpsc::TrySendError::Full(line)) => {
+                if Instant::now() >= deadline {
+                    return Err("Голос занят. Повторите через секунду.");
+                }
+                job = line;
+                drop(worker);
+                std::thread::sleep(Duration::from_millis(50));
+                worker = WORKER.lock().unwrap();
             }
         }
     }
@@ -214,9 +228,7 @@ pub fn render(text: &str, pitch: u8) -> Audio {
         .map_err(|_| FAILED)?;
     *worker = Some(tx);
     drop(worker);
-    result
-        .recv_timeout(Duration::from_secs(4))
-        .unwrap_or(Err(FAILED))
+    wait(result)
 }
 
 fn russian_voice() -> Result<(SpeechSynthesizer, f64), &'static str> {
@@ -283,7 +295,7 @@ mod tests {
     #[ignore = "Требуется установленный русский голос Windows, без воспроизведения звука"]
     fn russian_voice_sample() {
         let start = Instant::now();
-        let data = render(SAMPLE, 50).unwrap();
+        let data = render(SAMPLE, 50, start + std::time::Duration::from_secs(10)).unwrap();
         println!("{} bytes, cold {:?}", data.len(), start.elapsed());
         assert_eq!(&data[0..4], b"RIFF");
         assert!(data.len() > 60_000);

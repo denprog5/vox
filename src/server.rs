@@ -154,6 +154,7 @@ fn handle(stream: TcpStream, hub: SharedHub, port: u16) {
                 "oauth" => oauth(out, reader, hub),
                 "preview" => websocket(out, reader, Kind::Preview, hub),
                 "settings" => websocket(out, reader, Kind::Settings, hub),
+                "obs" => websocket(out, reader, Kind::Obs, hub),
                 _ => websocket(out, reader, Kind::Avatar, hub),
             }
         }
@@ -176,6 +177,8 @@ fn speak(out: &mut TcpStream, hub: &SharedHub, ticket: &str, query: &str) -> std
     let settings = hub.last("cfg").unwrap_or_default();
     let cfg = &settings["cfg"];
     let sample = ticket == "sample";
+    // Страница ждёт звук 12 секунд. Успеваем ответить раньше, даже если DA молчал.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let (text, pitch) = if sample {
         (
             cat_voice::SAMPLE.to_owned(),
@@ -200,7 +203,7 @@ fn speak(out: &mut TcpStream, hub: &SharedHub, ticket: &str, query: &str) -> std
         )
     };
     crate::win::lower_current_thread();
-    match cat_voice::render(&text, pitch) {
+    match cat_voice::render(&text, pitch, deadline) {
         Ok(wav) => respond(out, "200 OK", "audio/wav", &wav),
         Err(note) => {
             if !sample {
@@ -276,6 +279,7 @@ fn websocket(
     hub: SharedHub,
 ) {
     let (id, rx) = hub.add(kind);
+    let page = matches!(kind, Kind::Avatar | Kind::Obs);
     // Писатель — отдельный поток: спит на канале и пишет, когда приложению есть что сказать.
     let writer = match out.try_clone() {
         Ok(w) => w,
@@ -296,13 +300,16 @@ fn websocket(
                     dispatch(&hub, v);
                 }
             }
-            0x1 if kind == Kind::Avatar && payload == b"presented" => {
-                hub.send(true,r#"{"t":"presented"}"#);
+            0x1 if page && payload.starts_with(b"presented") => {
+                let seq = std::str::from_utf8(&payload)
+                    .ok()
+                    .and_then(|s| s.strip_prefix("presented:")?.parse().ok());
+                hub.presented(id, seq);
             }
-            0x1 if kind == Kind::Avatar && payload == b"voiceBlocked" => {
+            0x1 if page && payload == b"voiceBlocked" => {
                 hub.send(true,r#"{"t":"eventNote","text":"Не удалось воспроизвести голос. Проверьте разрешение на звук у источника Vox."}"#);
             }
-            0x1 if kind == Kind::Avatar && payload == b"overflow" => {
+            0x1 if page && payload == b"overflow" => {
                 hub.send(true,r#"{"t":"eventNote","text":"Очередь заполнена. Повторите донат из истории."}"#);
             }
             0x8 => break,

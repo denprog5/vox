@@ -51,7 +51,8 @@ pub(super) fn run(
             .timeout(Duration::from_secs(12))
             .build(),
     };
-    {
+    // Журнал DA уже открыт: канал оповещений пишет в него независимо от этого потока.
+    if provider == Provider::Twitch {
         let active = s.active.lock().unwrap();
         if *active {
             s.journal
@@ -61,8 +62,10 @@ pub(super) fn run(
         }
     }
     let mut delay = 3;
+    let mut failed = false;
     while s.running() {
-        if !s.history_ok {
+        // После ошибки оставляем её на виду, пока связь не восстановится.
+        if !s.history_ok && !failed {
             s.status("Подключаюсь…", false);
         }
         if provider == Provider::Da {
@@ -74,10 +77,23 @@ pub(super) fn run(
             Provider::Twitch => s.twitch(),
         };
         if let Err(message) = result {
+            failed = true;
             if s.history_ok {
                 s.connected("Донаты через историю · восстанавливаю прямую связь", true);
             } else {
-                s.status(message, false);
+                let backup = provider == Provider::Da && s.hub.da_voice.online();
+                s.status(
+                    match (backup, message) {
+                        (false, _) => message,
+                        (true, ACCESS) => {
+                            "Вход не работает. Войдите заново. Пока принимаю донаты по ссылке оповещений."
+                        }
+                        (true, _) => {
+                            "Нет связи с API. Повторяю подключение… Пока принимаю донаты по ссылке оповещений."
+                        }
+                    },
+                    false,
+                );
                 if let Some(reply) = s.reply.take() {
                     let _ = reply.send(json!({"ok":false,"text":message}));
                 }
@@ -154,6 +170,10 @@ impl Session {
     }
 
     fn request(&self, url: &str, body: Option<Value>) -> Result<Value> {
+        self.dated(url, body).map(|(body, _)| body)
+    }
+
+    fn dated(&self, url: &str, body: Option<Value>) -> Result<(Value, Option<u64>)> {
         if !self.running() {
             return Err(OFFLINE);
         }
@@ -166,7 +186,7 @@ impl Session {
         auth: &Credentials,
         url: &str,
         body: Option<Value>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<u64>)> {
         let method = if body.is_some() { "POST" } else { "GET" };
         let scheme = if url == VALIDATE { "OAuth" } else { "Bearer" };
         let mut req = http
@@ -190,7 +210,10 @@ impl Session {
         if !(200..300).contains(&response.status()) {
             return Err(INVALID);
         }
-        serde_json::from_reader(response.into_reader().take(1 << 20)).map_err(|_| INVALID)
+        let date = response.header("Date").and_then(http_date);
+        serde_json::from_reader(response.into_reader().take(1 << 20))
+            .map(|body| (body, date))
+            .map_err(|_| INVALID)
     }
 
     fn sync_history(&mut self, live: bool) {
@@ -214,7 +237,7 @@ impl Session {
                 journal.request_page()
             }
         };
-        let response = self.request(&format!("{DONATIONS}?page={page}"), None);
+        let response = self.dated(&format!("{DONATIONS}?page={page}"), None);
         self.requested_at = Some(Instant::now());
         if page == 1 {
             self.history_at = self.requested_at;
@@ -228,7 +251,10 @@ impl Session {
         let mut history = self.journal.lock().unwrap();
         let was_ok = self.history_ok;
         let ok = match response {
-            Ok(body) => apply_history(&body, page, &mut history, &self.hub),
+            Ok((body, date)) => {
+                history.server_time(date);
+                apply_history(&body, page, &mut history, &self.hub)
+            }
             Err(err) => {
                 let reason = match err {
                     ACCESS => "Для доступа к истории войдите через DonationAlerts заново.",
@@ -256,7 +282,14 @@ impl Session {
         let profile = self.request("https://www.donationalerts.com/api/v1/user/oauth", None)?;
         let user = &profile["data"];
         let login = user["code"].as_str().unwrap_or_default();
-        let channel = format!("$alerts:donation_{}", user["id"].as_u64().ok_or(INVALID)?);
+        let account = user["id"].as_u64().ok_or(INVALID)?;
+        let channel = format!("$alerts:donation_{account}");
+        {
+            let active = self.active.lock().unwrap();
+            if *active {
+                self.hub.da_voice.account(&self.hub, account);
+            }
+        }
         let token = user["socket_connection_token"].as_str().ok_or(INVALID)?;
         let mut ws = socket(DA)?;
         ws.send(Message::text(
@@ -374,7 +407,7 @@ impl Session {
         let (active, journal, hub) = (self.active.clone(), self.journal.clone(), self.hub.clone());
         thread::spawn(move || {
             let response =
-                Self::fetch(&http, Provider::Twitch, &auth, &url, None).and_then(|v| followers(&v));
+                Self::fetch(&http, Provider::Twitch, &auth, &url, None).and_then(|(v, _)| followers(&v));
             let running = active.lock().unwrap();
             if !*running {
                 return;
@@ -606,9 +639,18 @@ pub(super) fn donation(d: &Value) -> Option<(String, Value)> {
     };
     let amount = match &d["amount"] {
         Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
+        Value::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
         _ => return None,
     };
+    // Виджет присылает «100.00», API — 100.
+    let amount = amount
+        .strip_suffix(".00")
+        .or_else(|| amount.strip_suffix(".0"))
+        .unwrap_or(&amount);
+    let date = ["created_at", "date_created", "date_paid"]
+        .iter()
+        .find_map(|key| d[key].as_str())
+        .unwrap_or("");
     let currency = d["currency"].as_str()?;
     let body = &d["message"];
     let message_type = d["message_type"]
@@ -629,8 +671,30 @@ pub(super) fn donation(d: &Value) -> Option<(String, Value)> {
         id,
         json!({"t":"alert","kind":"donation","name":d["username"].as_str().unwrap_or(""),
         "recording":message_type.eq_ignore_ascii_case("audio"),
-        "date":d["created_at"].as_str().unwrap_or(""),"amount":format!("{amount} {currency}"),"message":message.chars().take(4096).collect::<String>()}),
+        "date":date,"at":d["created_at_ts"].as_u64(),
+        "amount":format!("{amount} {currency}"),"message":message.chars().take(4096).collect::<String>()}),
     ))
+}
+
+// «Sat, 28 Sep 2019 11:19:57 GMT» → секунды от 1970 года. Часы и пояс этого ПК не важны.
+fn http_date(text: &str) -> Option<u64> {
+    let mut parts = text.split_ascii_whitespace().skip(1);
+    let day: i64 = parts.next()?.parse().ok()?;
+    let name = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == name)? as i64
+        + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = win::days_from_civil(year, month, day);
+    (days * 86400 + h * 3600 + m * 60 + s).try_into().ok()
 }
 
 fn confirmed_twitch(body: &Value, kind: &str, session: &str) -> bool {
@@ -752,6 +816,18 @@ mod tests {
             let (id, alert) = publication(&frame).unwrap();
             assert_eq!(id, "100");
             assert_eq!(alert["amount"], "25.50 RUB");
+        }
+    }
+
+    #[test]
+    fn server_clock_is_read_from_the_response() {
+        assert_eq!(
+            http_date("Sat, 28 Sep 2019 11:19:57 GMT"),
+            Some(1_569_669_597)
+        );
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:09 GMT"), Some(9));
+        for bad in ["", "28 Sep 2019", "Sat, 28 Foo 2019 11:19:57 GMT", "Sat, x Sep 2019 1:2:3"] {
+            assert_eq!(http_date(bad), None);
         }
     }
 

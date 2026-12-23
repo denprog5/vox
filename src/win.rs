@@ -331,6 +331,16 @@ fn message_box(text: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags) }
 }
 
+/// Местные дата и время для журнала событий.
+pub fn local_time() -> String {
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
 /// Номер текущих суток (дни от 1970-01-01); сутки начинаются в `day_start_hour` по местному времени.
 pub fn local_day_key(day_start_hour: u8) -> i64 {
     let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
@@ -340,7 +350,7 @@ pub fn local_day_key(day_start_hour: u8) -> i64 {
 }
 
 /// Дни от 1970-01-01 (алгоритм Хиннанта).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;

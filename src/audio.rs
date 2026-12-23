@@ -136,11 +136,10 @@ where
             }
         },
         |e| {
-            if matches!(
+            // Остальные ошибки завершают поток записи: без перезапуска Vox молча оглохнет.
+            if !matches!(
                 e.kind(),
-                ErrorKind::DeviceNotAvailable
-                    | ErrorKind::StreamInvalidated
-                    | ErrorKind::HostUnavailable
+                ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged
             ) {
                 win::notify_main(win::EV_STREAM_ERROR);
             }

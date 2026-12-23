@@ -1,5 +1,6 @@
-//! Получаем только озвучку из дополнительного потока DA. Само событие,
-//! его ID и разрешение на показ по-прежнему поступают из OAuth-интеграции.
+//! Дополнительный поток DA по ссылке виджета «Оповещения». Он приносит озвучку и служит
+//! вторым источником донатов: работает, даже если вход или API DonationAlerts недоступны.
+//! Номер доната в обоих источниках один и тот же, поэтому в эфир он выходит один раз.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -10,6 +11,8 @@ use url::Url;
 
 const WAIT: Duration = Duration::from_millis(2800);
 const MAX_AUDIO: u64 = 6 * 1024 * 1024;
+/// Владелец ссылки, которую подключили без входа в DonationAlerts.
+const GUEST: [u8; 32] = [0; 32];
 const WAITING: &str = "Канал открыт. Жду оповещение DA для проверки ссылки.";
 
 #[derive(Serialize, Deserialize)]
@@ -17,6 +20,9 @@ struct Link {
     owner: [u8; 32],
     token: String,
     standard: Option<String>,
+    /// Аккаунт DA. По нему ссылка переживает повторный вход, когда меняется ключ OAuth.
+    #[serde(default)]
+    account: Option<u64>,
 }
 
 #[derive(Default)]
@@ -33,6 +39,16 @@ struct State {
     online: bool,
     note: String,
     clips: VecDeque<Clip>,
+    account: Option<u64>,
+    journal: Option<Journal>,
+}
+
+struct Packet {
+    clip: Option<Clip>,
+    event: Option<(String, Value)>,
+    /// DA уже показывал это оповещение — вероятно, его повторили из кабинета.
+    repeated: bool,
+    note: &'static str,
 }
 
 struct Clip {
@@ -88,6 +104,11 @@ fn audio_url(value: &str) -> Option<String> {
     .then(|| url.to_string())
 }
 
+fn stored() -> Option<Link> {
+    let bytes = protect(&std::fs::read(path()).ok()?, false)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn save(link: &Link) -> Option<()> {
     let bytes = protect(&serde_json::to_vec(link).ok()?, true)?;
     counter::write_atomic(&path(), &bytes).ok()
@@ -105,23 +126,51 @@ impl State {
             "online":self.online,"note":self.note,"standard":standard.is_some(),"clips":clips})
             .to_string(),
         );
+        if self.owner == Some(GUEST) && self.link.is_some() {
+            let text = if self.online {
+                "Принимаю донаты по ссылке оповещений. Войдите, чтобы видеть историю."
+            } else {
+                "Подключаюсь по ссылке оповещений…"
+            };
+            Provider::Da.status(hub, text, false, false);
+        }
     }
 }
 
 impl Bridge {
-    pub(super) fn begin(&self, hub: &SharedHub, oauth: &str) {
-        let owner: [u8; 32] = Sha256::digest(oauth.as_bytes()).into();
-        let link = std::fs::read(path())
-            .ok()
-            .and_then(|d| protect(&d, false))
-            .and_then(|d| serde_json::from_slice::<Link>(&d).ok())
-            .filter(|l| l.owner == owner);
+    /// `oauth` — ключ входа. Без него ссылка работает сама по себе.
+    pub(super) fn begin(&self, hub: &SharedHub, oauth: Option<&str>, journal: Journal) {
+        let owner = oauth.map_or(GUEST, |key| Sha256::digest(key.as_bytes()).into());
+        let link = stored().filter(|l| owner == GUEST || l.owner == owner || l.owner == GUEST);
         let mut state = self.state.lock().unwrap();
         state.owner = Some(owner);
+        state.journal = Some(journal);
         if let Some(link) = link {
             self.connect(&mut state, hub, link);
         } else {
             state.publish(hub);
+        }
+    }
+
+    pub(super) fn online(&self) -> bool {
+        self.state.lock().unwrap().online
+    }
+
+    /// Вход подтверждён. Ссылку этого же аккаунта возвращаем после повторного входа.
+    pub(super) fn account(&self, hub: &SharedHub, account: u64) {
+        let mut s = self.state.lock().unwrap();
+        let Some(owner) = s.owner else { return };
+        s.account = Some(account);
+        if let Some(link) = s.link.as_mut() {
+            if link.account != Some(account) || link.owner != owner {
+                link.owner = owner;
+                link.account = Some(account);
+                let _ = save(link);
+            }
+        } else if let Some(mut link) = stored().filter(|l| l.account == Some(account)) {
+            link.owner = owner;
+            let _ = save(&link);
+            self.connect(&mut s, hub, link);
         }
     }
 
@@ -143,9 +192,11 @@ impl Bridge {
         let secret = link.token.clone();
         *s = State {
             generation,
-            owner: Some(link.owner),
+            owner: s.owner,
             link: Some(link),
-            note: "Подключаю звук DA…".into(),
+            note: "Подключаю канал DA…".into(),
+            account: s.account,
+            journal: s.journal.take(),
             ..State::default()
         };
         self.ready.notify_all();
@@ -160,10 +211,15 @@ impl Bridge {
             *s = State {
                 generation: s.generation + 1,
                 owner: s.owner,
+                account: s.account,
+                journal: s.journal.take(),
                 ..State::default()
             };
             remove_file(&mut s);
             self.ready.notify_all();
+            if s.owner == Some(GUEST) {
+                Provider::Da.status(hub, "Не подключено", false, false);
+            }
         } else if let Some(owner) = s.owner {
             if cmd["action"] == "linkVoice" {
                 if let Some(token) = cmd["url"].as_str().and_then(token) {
@@ -171,6 +227,7 @@ impl Bridge {
                         owner,
                         token,
                         standard: None,
+                        account: s.account,
                     };
                     if save(&link).is_some() {
                         return self.connect(&mut s, hub, link);
@@ -207,26 +264,33 @@ impl Bridge {
         s.publish(hub);
     }
 
-    fn receive(&self, hub: &SharedHub, generation: u64, clip: Option<Clip>, note: &str) {
+    fn receive(&self, hub: &SharedHub, generation: u64, packet: Packet) {
         let mut s = self.state.lock().unwrap();
         if s.generation != generation {
             return;
         }
-        s.note = note.into();
-        if let Some(clip) = clip {
-            // Отдельно полученная дорожка никогда не запускает оповещение.
+        s.note = packet.note.into();
+        if let Some(clip) = packet.clip {
             // Неполный повтор не должен стирать уже полученный звук.
             if clip.url.is_none() && s.clips.iter().any(|c| c.id == clip.id && c.url.is_some()) {
                 s.note = "Повтор пришёл без звука. Сохранил прежнюю дорожку.".into();
-                s.publish(hub);
-                return;
+            } else {
+                s.clips.retain(|c| c.id != clip.id);
+                s.clips.push_front(clip);
+                s.clips.truncate(240);
+                self.ready.notify_all();
             }
-            s.clips.retain(|c| c.id != clip.id);
-            s.clips.push_front(clip);
-            s.clips.truncate(240);
-            self.ready.notify_all();
         }
         s.publish(hub);
+        // Дорожка уже на месте, поэтому показ сразу найдёт свой звук. Блокировку держим,
+        // чтобы донат не попал в эфир после выхода из аккаунта.
+        if let Some(journal) = &s.journal {
+            let mut history = journal.lock().unwrap();
+            match packet.event {
+                Some((id, event)) => history.widget(id, event, packet.repeated, hub),
+                None => history.refresh = true,
+            }
+        }
     }
 
     fn lookup(&self, id: &str) -> Option<(u64, String)> {
@@ -287,8 +351,11 @@ fn worker(hub: SharedHub, generation: u64, secret: String) {
         if s.generation != generation {
             return;
         }
+        if s.online {
+            log("da · ссылка оповещений отключилась");
+        }
         s.online = false;
-        s.note = "Нет связи с каналом голоса DA. Переподключаюсь…".into();
+        s.note = "Нет связи с каналом оповещений DA. Переподключаюсь…".into();
         s.publish(&hub);
         bridge.ready.notify_all();
         if start.elapsed().as_secs() > 60 {
@@ -345,60 +412,69 @@ fn listen(hub: &SharedHub, generation: u64, secret: &str) -> Option<()> {
             s.online = true;
             s.note = WAITING.into();
             s.publish(hub);
+            log("da · ссылка оповещений на связи");
         } else if frame == "2" {
             ws.send(Message::text("3")).ok()?;
         } else if frame == "1" || frame == "41" || frame.starts_with("44") {
             return None;
         } else if sent && let Some(data) = frame.strip_prefix("42") {
-            let Some((clip, note)) = parse(data) else {
-                continue;
-            };
-            bridge.receive(hub, generation, clip, note);
+            if let Some(packet) = parse(data) {
+                bridge.receive(hub, generation, packet);
+            }
         }
     }
 }
 
-fn parse(data: &str) -> Option<(Option<Clip>, &'static str)> {
+fn parse(data: &str) -> Option<Packet> {
     let frame: Value = serde_json::from_str(data).ok()?;
     if frame[0] != "donation" {
         return None;
     }
-    let parsed;
-    let d = if let Some(raw) = frame[1].as_str() {
-        parsed = serde_json::from_str::<Value>(raw).ok()?;
-        &parsed
-    } else {
-        &frame[1]
+    let mut d = match frame[1].as_str() {
+        Some(raw) => serde_json::from_str::<Value>(raw).ok()?,
+        None => frame[1].clone(),
     };
-    if d["alert_type"] != 1 && d["alert_type"] != "1" {
+    let flag = |v: &Value| *v == true || *v == 1 || *v == "1";
+    // В новом формате DA не указывает тип: донат узнаём по сумме и валюте.
+    let typed = flag(&d["alert_type"]);
+    if !typed && !d["alert_type"].is_null() {
         return None;
     }
-    if d["_is_test_alert"] == true || d["_is_test_alert"] == 1 || d["_is_test_alert"] == "1" {
-        return Some((
-            None,
-            "Тест DA получен. Связь есть. У теста может не быть звука.",
-        ));
+    let mut packet = Packet {
+        clip: None,
+        event: None,
+        repeated: flag(&d["is_shown"]),
+        note: "Тест DA получен. Связь есть. У теста может не быть звука.",
+    };
+    if flag(&d["_is_test_alert"]) {
+        return Some(packet);
     }
-    let id = d["id"]
-        .as_u64()
-        .or_else(|| d["id"].as_str()?.parse().ok())?;
-    if id == 0 || d["message_type"] == "audio" {
-        return None;
+    if typed && let Some(fields) = d.as_object_mut() {
+        fields.remove("name");
+    }
+    packet.event = live::donation(&d).filter(|(id, _)| id.parse::<u64>().is_ok_and(|n| n > 0));
+    let Some((id, event)) = &packet.event else {
+        packet.note = "DA прислал донат в незнакомом формате. Сверяю историю.";
+        return typed.then_some(packet);
+    };
+    if event["recording"] == true {
+        packet.note = "Получен донат с голосовой записью. Vox её не проигрывает.";
+        return Some(packet);
     }
     let url = d["tts_url"].as_str().and_then(audio_url);
-    let note = if url.is_some() {
+    packet.note = if url.is_some() {
         "DA прислал озвучку. Дорожка доступна для повтора в этом сеансе."
     } else if d["tts_url"].as_str().is_some_and(|s| !s.is_empty()) {
         "DA прислал неподдерживаемую ссылку. Использую голос кота."
     } else {
         "Оповещение получено без дорожки DA. Использую голос кота."
     };
-    let clip = Clip {
-        id: id.to_string(),
+    packet.clip = Some(Clip {
+        id: id.clone(),
         url,
-        voice: voice_key(d),
-    };
-    Some((Some(clip), note))
+        voice: voice_key(&d),
+    });
+    Some(packet)
 }
 
 // ID голоса не входит в контракт DA. Не считаем файл, сумму или ник
@@ -472,12 +548,75 @@ mod tests {
             token: "private-token".into(),
             owner: [1; 32],
             standard: None,
+            account: None,
         });
     }
     fn receive(hub: &SharedHub, id: u64, attrs: Value) {
-        let packet=json!(["donation",json!({"id":id,"alert_type":"1","message_type":"text","tts_url":URL,"additional_data":attrs.to_string()}).to_string()]);
-        let (clip, note) = parse(&packet.to_string()).unwrap();
-        hub.da_voice.receive(hub, 0, clip, note);
+        let packet=json!(["donation",json!({"id":id,"alert_type":"1","message_type":"text","amount":"5.00","currency":"RUB","tts_url":URL,"additional_data":attrs.to_string()}).to_string()]);
+        hub.da_voice
+            .receive(hub, 0, parse(&packet.to_string()).unwrap());
+    }
+
+    #[test]
+    fn link_without_login_reports_its_own_status() {
+        let hub = SharedHub::default();
+        setup(&hub);
+        let mut s = hub.da_voice.state.lock().unwrap();
+        s.owner = Some(GUEST);
+        for (online, text) in [(false, "Подключаюсь"), (true, "Принимаю донаты")] {
+            s.online = online;
+            s.publish(&hub);
+            let status = hub.last("da").unwrap();
+            assert!(status["text"].as_str().unwrap().starts_with(text));
+            assert_eq!(status["ok"], false);
+        }
+        assert_eq!(hub.last("widgetVoice").unwrap()["loggedIn"], true);
+    }
+
+    #[test]
+    fn donation_reaches_the_overlay_through_the_link_alone() {
+        let hub = SharedHub::default();
+        setup(&hub);
+        hub.sticky(
+            "cfg",
+            json!({"t":"cfg","cfg":{"donation_messages":true}}).to_string(),
+        );
+        let (_, rx) = hub.add(Kind::Avatar);
+        rx.try_iter().count();
+        let journal = Journal::default();
+        hub.da_voice.state.lock().unwrap().journal = Some(journal.clone());
+        // Прежний формат: строка JSON, тип "1", сумма с копейками.
+        let old = json!({"id":"300","alert_type":"1","is_shown":"0","username":"Лис",
+            "name":"Что угодно","amount":"100.00","currency":"RUB","message":"Давай!",
+            "message_type":"text","date_created":"2026-12-17 20:47:00","tts_url":URL});
+        // Новый формат: объект без alert_type.
+        let new = json!({"id":301,"name":"Donations","is_shown":0,"username":"Кот","amount":5,
+            "currency":"EUR","message":"","message_type":"text","payin_system":null});
+        for (frame, sum) in [
+            (json!(["donation", old.to_string()]), "100 RUB"),
+            (json!(["donation", new]), "5 EUR"),
+        ] {
+            for _ in 0..2 {
+                hub.da_voice
+                    .receive(&hub, 0, parse(&frame.to_string()).unwrap());
+            }
+            let shown: Vec<_> = rx.try_iter().collect();
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            let alert: Value = serde_json::from_str(&shown[0]).unwrap();
+            assert_eq!(alert["amount"], sum);
+        }
+        assert_eq!(hub.da_voice.lookup("300").unwrap().1, URL);
+        let first = &hub.last("donations").unwrap()["items"][1];
+        assert_eq!(first["date"], "2026-12-17 20:47:00");
+        assert_eq!(first["message"], "Давай!");
+        // Незнакомый донат не теряем молча: сверяем историю через API.
+        let odd = r#"["donation",{"alert_type":1,"id":302}]"#;
+        hub.da_voice.receive(&hub, 0, parse(odd).unwrap());
+        assert!(journal.lock().unwrap().refresh);
+        // После выхода запоздавший донат в эфир не попадает.
+        hub.da_voice.close(&hub, false);
+        receive(&hub, 303, Value::Null);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -502,13 +641,18 @@ mod tests {
         }
         assert_eq!(mime(b"RIFF1234WAVE"), Some("audio/wav"));
         assert_eq!(mime(b"<!DOCTYPE html>"), None);
-        assert!(parse(r#"["donation",{"alert_type":1,"id":2,"message_type":"audio"}]"#).is_none());
-        assert!(
-            parse(r#"["donation",{"alert_type":1,"id":2,"_is_test_alert":true}]"#)
-                .unwrap()
-                .0
-                .is_none()
-        );
+        let audio = parse(r#"["donation",{"alert_type":1,"id":2,"message_type":"audio","amount":1,"currency":"RUB"}]"#).unwrap();
+        assert!(audio.clip.is_none());
+        assert_eq!(audio.event.unwrap().1["recording"], true);
+        let test = parse(r#"["donation",{"alert_type":1,"id":2,"_is_test_alert":true,"amount":1,"currency":"RUB"}]"#).unwrap();
+        assert!(test.clip.is_none() && test.event.is_none());
+        for other in [
+            r#"["donation",{"alert_type":"4","id":2,"amount":1,"currency":"RUB"}]"#,
+            r#"["donation",{"id":2,"username":"Кот"}]"#,
+            r#"["donation",{"id":2,"name":"Follows","amount":1,"currency":"RUB"}]"#,
+        ] {
+            assert!(parse(other).is_none());
+        }
     }
 
     #[test]
@@ -551,9 +695,8 @@ mod tests {
         let copy = hub.clone();
         let pending = thread::spawn(move || copy.da_voice.lookup("22"));
         receive(&hub, 21, Value::Null);
-        let (clip, note) =
-            parse(r#"["donation",{"alert_type":1,"id":"22","tts_url":null}]"#).unwrap();
-        hub.da_voice.receive(&hub, 0, clip, note);
+        let silent = r#"["donation",{"alert_type":1,"id":"22","tts_url":null,"amount":1,"currency":"RUB"}]"#;
+        hub.da_voice.receive(&hub, 0, parse(silent).unwrap());
         assert!(pending.join().unwrap().is_none());
         assert_eq!(hub.da_voice.lookup("21").unwrap().1, URL);
     }

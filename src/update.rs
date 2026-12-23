@@ -105,8 +105,13 @@ fn run(shared: Arc<Mutex<Shared>>, hub: SharedHub) {
     publish(&hub, None, None);
     let mut found: Option<Release> = None;
     let mut delay = FIRST_CHECK;
+    let mut cleaned = !installed();
     loop {
         thread::park_timeout(delay);
+        // К первой проверке установщик, который нас запустил, уже закрылся.
+        if !std::mem::replace(&mut cleaned, true) {
+            remove_old_installers(&std::env::temp_dir());
+        }
         let (manual, install, auto) = {
             let mut s = shared.lock().unwrap();
             let r = (s.manual, s.install, s.auto);
@@ -233,7 +238,10 @@ fn launch_installer(setup: &std::path::Path) -> Result<(), String> {
         .arg(format!("/DIR={}", dir.display()))
         .arg(format!("/VOXDIR={}", dir.display()))
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(setup);
+            e.to_string()
+        })?;
     loop {
         if marker.is_file() {
             let _ = std::fs::remove_file(marker);
@@ -244,6 +252,25 @@ fn launch_installer(setup: &std::path::Path) -> Result<(), String> {
             return Err(format!("Установщик завершился до замены файлов ({status})."));
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Скачанный установщик после обновления больше не нужен. Занятый файл удалим в другой раз.
+fn remove_old_installers(dir: &std::path::Path) {
+    let ours = |name: &str| {
+        name.strip_prefix("Vox-")
+            .and_then(|s| s.strip_suffix(".exe"))
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(pid, stamp)| {
+                [pid, stamp]
+                    .iter()
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(ours) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -430,6 +457,20 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_own_downloaded_installers_are_removed() {
+        let dir = std::env::temp_dir().join(format!("vox-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = ["Vox-Setup-2.8.1.exe", "Vox-1-2.txt", "Vox-1-.exe", "Other-1-2.exe"];
+        for name in keep.iter().chain(&["Vox-1300-1797710769450764800.exe"]) {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        remove_old_installers(&dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), keep.len());
+        assert!(keep.iter().all(|name| dir.join(name).exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn update_versions_compare() {
